@@ -10,7 +10,7 @@ import scipy.sparse as sp
 from . import medsboost
 from .file_name import get_model_files
 from .gbdt_model import GradientBoostedTreesModel
-from .medsboost import MedsBoost
+from .medsboost import BinnedMatrix, MedsBoost
 from .medsboost.ensemble import MedsBoostEnsemble
 from .tabular_dataset import TabularDataset
 
@@ -117,6 +117,10 @@ class MedsBoostModel(GradientBoostedTreesModel):
             logger.warning("medsboost loads the data in memory; ignoring keep_data_in_memory=False.")
         start = time.perf_counter()
         self._build_iterators()
+        if self._stream_binned():
+            self._build_binned()
+            logger.info(f"medsboost: binned train/tuning shard by shard in {time.perf_counter() - start:.1f}s")
+            return
         self._set_data(
             self.itrain.get_data(),
             self.ituning.get_data(),
@@ -127,6 +131,62 @@ class MedsBoostModel(GradientBoostedTreesModel):
         if self._ensemble_members() > 1:
             self.groups = (self._subject_ids(self.itrain), self._subject_ids(self.ituning))
         logger.info(f"medsboost: loaded train/tuning/held_out in {time.perf_counter() - start:.1f}s")
+
+    def _stream_binned(self) -> bool:
+        """Whether to bin the data shard by shard (``stream_binned``; single models only)."""
+        if not self.cfg.get("stream_binned", False):
+            return False
+        if self._ensemble_members() > 1:
+            logger.warning("medsboost: stream_binned does not support ensembles; loading the data in memory.")
+            return False
+        return True
+
+    def _model_params(self) -> dict:
+        return dict(self.cfg.model) if self.cfg.get("model") is not None else {}
+
+    def _build_binned(self):
+        """Bins the train and tuning splits shard by shard into medsboost's compact store: the float matrices
+        never exist whole (held-out and tuning predictions read their shards again, one at a time)."""
+        labels = self.itrain._load_labels()
+        y_train = np.concatenate([np.asarray(labels[s]) for s in self.itrain._data_shards]).astype(np.float32)
+        prevalence = float(y_train.mean()) if len(y_train) else 0.0
+        bp = MedsBoost(**self._model_params()).binning_params(prevalence)
+        sample_k = int(self.cfg.get("bin_sample_k") or 4096)
+        self.slots = column_slots(self.itrain)
+        train = BinnedMatrix(len(self.slots), max_bin=bp["max_bin"], sample_k=sample_k, threads=bp["threads"])
+        ys = []
+        for i in range(len(self.itrain._data_shards)):
+            X, y = self.itrain.get_data_shards(i)
+            train.add(X)
+            ys.append(np.asarray(y, dtype=np.float32))
+            del X
+        train.finish()
+        y_train = np.concatenate(ys)
+        min_nnz = int(self.cfg.get("min_column_nnz") or 0)
+        if min_nnz > 1:
+            usable = train.drop_rare(min_nnz)
+            logger.info(f"medsboost: {usable} usable columns of {len(self.slots)} (min_column_nnz={min_nnz})")
+        tuning = BinnedMatrix.frozen(train)
+        ys = []
+        for i in range(len(self.ituning._data_shards)):
+            X, y = self.ituning.get_data_shards(i)
+            tuning.add(X)
+            ys.append(np.asarray(y, dtype=np.float32))
+            del X
+        tuning.finish()
+        logger.info(f"medsboost: binned store {train.stats}")
+        self.binned = (train, y_train, tuning, np.concatenate(ys))
+        self.groups = None
+
+    def _predict_shards(self, it: TabularDataset) -> tuple[np.ndarray, np.ndarray]:
+        """Labels and probabilities of a split, reading and scoring one shard at a time."""
+        ys, ps = [], []
+        for i in range(len(it._data_shards)):
+            X, y = it.get_data_shards(i)
+            ys.append(np.asarray(y))
+            ps.append(self.model.predict_proba(X))
+            del X
+        return np.concatenate(ys), np.concatenate(ps)
 
     @staticmethod
     def _subject_ids(it: TabularDataset) -> np.ndarray:
@@ -214,8 +274,20 @@ class MedsBoostModel(GradientBoostedTreesModel):
             ...     bool(np.allclose(reloaded._predict("held_out")[1], model._predict("held_out")[1]))
             True
         """
-        params = dict(self.cfg.model) if self.cfg.get("model") is not None else {}
+        params = self._model_params()
         start = time.perf_counter()
+        if getattr(self, "binned", None) is not None:
+            train, y_train, tuning, y_tuning = self.binned
+            self.model = MedsBoost(**params).fit_binned(train, y_train, tuning, y_tuning, slots=self.slots)
+            self.tuning_scores = (y_tuning, 1.0 / (1.0 + np.exp(-self.model.tuning_raw)))
+            train.free()
+            tuning.free()
+            self.binned = None
+            logger.info(
+                f"medsboost: kept {self.model.num_trees} trees (best on tuning) of "
+                f"{self.model.info['trees_trained']} after {time.perf_counter() - start:.1f}s"
+            )
+            return
         members = self._ensemble_members()
         if members <= 1:
             self.model = MedsBoost(**params).fit(*self.dtrain, *self.dtuning, slots=self.slots)
@@ -257,6 +329,10 @@ class MedsBoostModel(GradientBoostedTreesModel):
 
     def _predict(self, split="held_out") -> tuple[np.ndarray, np.ndarray]:
         """Returns labels and predicted probabilities."""
+        if split == meds.tuning_split and getattr(self, "tuning_scores", None) is not None:
+            return self.tuning_scores
+        if self.dtrain is None and self.itrain is not None and split in (meds.tuning_split, meds.held_out_split):
+            return self._predict_shards(self.ituning if split == meds.tuning_split else self.iheld_out)
         if split == meds.tuning_split:
             X, y = self.dtuning
         elif split == meds.held_out_split:

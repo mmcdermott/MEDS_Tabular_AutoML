@@ -287,6 +287,22 @@ def library() -> ct.CDLL:
     lib.medsboost_num_trees.argtypes = [ct.c_void_p]
     lib.medsboost_num_features.restype = ct.c_int64
     lib.medsboost_num_features.argtypes = [ct.c_void_p]
+    lib.medsboost_binner_new.restype = ct.c_void_p
+    lib.medsboost_binner_new.argtypes = [ct.c_int64, ct.c_int, ct.c_int64, ct.c_int]
+    lib.medsboost_binner_new_frozen.restype = ct.c_void_p
+    lib.medsboost_binner_new_frozen.argtypes = [ct.c_void_p, ct.c_int]
+    lib.medsboost_binner_add.restype = ct.c_int
+    lib.medsboost_binner_add.argtypes = [ct.c_void_p, ct.c_int64, I64P, I32P, F32P]
+    lib.medsboost_binner_finish.restype = ct.c_int
+    lib.medsboost_binner_finish.argtypes = [ct.c_void_p]
+    lib.medsboost_binner_stats.restype = ct.c_int
+    lib.medsboost_binner_stats.argtypes = [ct.c_void_p, F64P]
+    lib.medsboost_binner_drop_rare.restype = ct.c_int64
+    lib.medsboost_binner_drop_rare.argtypes = [ct.c_void_p, ct.c_int64]
+    lib.medsboost_binner_free.restype = None
+    lib.medsboost_binner_free.argtypes = [ct.c_void_p]
+    lib.medsboost_train_binned.restype = ct.c_void_p
+    lib.medsboost_train_binned.argtypes = [ct.c_void_p, F32P, ct.c_void_p, F32P, I32P, F64P, F64P, F64P]
     return lib
 
 
@@ -320,7 +336,7 @@ STANDARD_PROFILE = {
     "learning_rate": 0.05,
     "max_rounds": 1000,
     "min_sum_hessian": 1e-3,
-    "layouts": 14,
+    "layouts": 7,
     "goss_top": 0.3,
     "goss_other": 0.2,
 }
@@ -347,6 +363,108 @@ def _check_goss(goss_top: float, goss_other: float) -> None:
         )
     if goss_top > 0 and goss_other <= 0:
         raise ValueError("goss_other must be > 0 when goss_top > 0 (the rest would never be sampled)")
+
+
+class BinnedMatrix:
+    """Rows binned shard by shard for :meth:`MedsBoost.fit_binned`, so the float matrix never exists whole.
+
+    Add row shards in order (any scipy sparse matrix or array, all with ``n_columns`` columns), then call
+    :meth:`finish`. A column's bins come from its first ``sample_k`` non-zero values (all of them when it has
+    fewer, which then gives the same bins as :meth:`MedsBoost.fit`). Training rows are kept as 1-byte bins
+    and delta-coded row indices (~2-3 bytes per non-zero instead of 8). Evaluation rows use
+    :meth:`frozen` (the training bins). :meth:`MedsBoost.fit_binned` takes over both matrices' data.
+
+    Examples:
+        >>> X = sp.random(600, 40, density=0.3, format="csr", random_state=0, dtype=np.float32)
+        >>> y = (X[:, 0].toarray().ravel() + X[:, 1].toarray().ravel() > 0.6).astype(np.float32)
+        >>> tr = BinnedMatrix(40, max_bin=15, threads=2)
+        >>> for a in range(0, 400, 150):
+        ...     tr.add(X[a : min(a + 150, 400)])
+        >>> tr.finish()
+        >>> tu = BinnedMatrix.frozen(tr)
+        >>> tu.add(X[400:500])
+        >>> tu.finish()
+        >>> kw = dict(threads=2, num_leaves=15, min_child_samples=5, max_rounds=40, early_stopping=10)
+        >>> m1 = MedsBoost(**kw).fit_binned(tr, y[:400], tu, y[400:500])
+        >>> m2 = MedsBoost(**kw).fit(X[:400], y[:400], X[400:500], y[400:500])
+        >>> bool(np.array_equal(m1.predict_raw(X[500:]), m2.predict_raw(X[500:])))
+        True
+    """
+
+    def __init__(self, n_columns: int, max_bin: int = 15, sample_k: int = 4096, threads: int = 0):
+        lib = library()
+        self.n_columns, self.max_bin, self.sample_k = int(n_columns), int(max_bin), int(sample_k)
+        self.threads = int(threads) or default_threads()
+        self.frozen_from = None
+        self._handle = lib.medsboost_binner_new(self.n_columns, self.max_bin, self.sample_k, self.threads)
+        if not self._handle:
+            raise RuntimeError(lib.medsboost_last_error().decode())
+        self.finished = self.consumed = False
+
+    @classmethod
+    def frozen(cls, train: BinnedMatrix, threads: int = 0) -> BinnedMatrix:
+        """An evaluation matrix binned with the bins of a finished training matrix."""
+        if not train.finished or train.frozen_from is not None:
+            raise ValueError("frozen() needs a finished training BinnedMatrix")
+        lib = library()
+        self = cls.__new__(cls)
+        self.n_columns, self.max_bin, self.sample_k = train.n_columns, train.max_bin, train.sample_k
+        self.threads = int(threads) or train.threads
+        self.frozen_from = train
+        self._handle = lib.medsboost_binner_new_frozen(train._handle, self.threads)
+        if not self._handle:
+            raise RuntimeError(lib.medsboost_last_error().decode())
+        self.finished = self.consumed = False
+        return self
+
+    def add(self, X) -> None:
+        """Appends a shard of rows (after every row added so far)."""
+        if self.finished:
+            raise RuntimeError("add() after finish()")
+        X = sp.csc_matrix(X, dtype=np.float32)
+        if X.shape[1] != self.n_columns:
+            raise ValueError(f"the shard has {X.shape[1]} columns, expected {self.n_columns}")
+        X.sort_indices()
+        ptr, idx = X.indptr.astype(np.int64), X.indices.astype(np.int32, copy=False)
+        val = np.ascontiguousarray(X.data, dtype=np.float32)
+        lib = library()
+        rc = lib.medsboost_binner_add(self._handle, X.shape[0], _ptr(ptr, I64P), _ptr(idx, I32P), _ptr(val, F32P))
+        if rc != 0:
+            raise RuntimeError(lib.medsboost_last_error().decode())
+
+    def finish(self) -> None:
+        lib = library()
+        if lib.medsboost_binner_finish(self._handle) != 0:
+            raise RuntimeError(lib.medsboost_last_error().decode())
+        self.finished = True
+
+    @property
+    def stats(self) -> dict:
+        """Rows, stored entries, store size, time spent and the columns binned from a sample."""
+        out = np.zeros(7)
+        library().medsboost_binner_stats(self._handle, _ptr(out, F64P))
+        keys = ("rows", "entries", "store_bytes", "add_s", "finish_s", "input_nnz", "sampled_columns")
+        return {k: (float(v) if k.endswith("_s") else int(v)) for k, v in zip(keys, out, strict=True)}
+
+    def drop_rare(self, min_nnz: int) -> int:
+        """Makes the columns with fewer than ``min_nnz`` non-zero rows unusable (before :meth:`frozen`, which
+        copies the bins); returns the number of usable columns."""
+        if not self.finished or self.frozen_from is not None:
+            raise ValueError("drop_rare needs a finished training BinnedMatrix")
+        return int(library().medsboost_binner_drop_rare(self._handle, int(min_nnz)))
+
+    @property
+    def n_rows(self) -> int:
+        return self.stats["rows"]
+
+    def free(self) -> None:
+        if getattr(self, "_handle", None):
+            with contextlib.suppress(Exception):
+                library().medsboost_binner_free(self._handle)
+            self._handle = None
+
+    def __del__(self):
+        self.free()
 
 
 class MedsBoost:
@@ -566,6 +684,86 @@ class MedsBoost:
             "score_s": float(info[7]),
         }
         return self
+
+    def fit_binned(
+        self,
+        train: BinnedMatrix,
+        y_train,
+        tuning: BinnedMatrix,
+        y_tuning,
+        slots: np.ndarray | None = None,
+    ) -> MedsBoost:
+        """:meth:`fit` from :class:`BinnedMatrix` inputs (the tuning one :meth:`BinnedMatrix.frozen` from the
+        training one). Takes over both matrices' data; they cannot be reused.
+
+        The matrices' ``max_bin`` must be the profile's (:meth:`binning_params` gives it for a prevalence).
+        """
+        if not (train.finished and tuning.finished) or tuning.frozen_from is not train:
+            raise ValueError("fit_binned needs a finished training BinnedMatrix and a finished frozen() one")
+        if train.consumed or tuning.consumed:
+            raise ValueError("these BinnedMatrix objects were already used by fit_binned")
+        lib = library()
+        n, m = train.n_rows, train.n_columns
+        n_tun = tuning.n_rows
+        y = np.ascontiguousarray(y_train, dtype=np.float32)
+        yt = np.ascontiguousarray(y_tuning, dtype=np.float32)
+        if len(y) != n or len(yt) != n_tun:
+            raise ValueError(f"labels: {len(y)} / {len(yt)} for {n} / {n_tun} rows")
+        if n_tun == 0:
+            raise ValueError("the tuning split is empty")
+        prevalence = float(y.mean()) if len(y) else 0.0
+        profile = self._resolve_profile(prevalence)
+        if int(self.params["max_bin"]) != train.max_bin:
+            raise ValueError(
+                f"the matrices were binned with max_bin={train.max_bin}, the {profile} profile uses "
+                f"{self.params['max_bin']}: build them with MedsBoost.binning_params(prevalence)"
+            )
+        slots = np.arange(m, dtype=np.int32) if slots is None else np.ascontiguousarray(slots, dtype=np.int32)
+        if slots.shape != (m,):
+            raise ValueError(f"slots must have one entry per column ({m}), got {slots.shape}")
+        out_tun, info = np.zeros(n_tun), np.zeros(16)
+        self.free()
+        grp = np.full(1, -1, np.int32)
+        lib.medsboost_set_groups.argtypes = [I32P, ct.c_int64]
+        lib.medsboost_set_groups(_ptr(grp, I32P), len(grp))
+        self._handle = lib.medsboost_train_binned(
+            train._handle,
+            _ptr(y, F32P),
+            tuning._handle,
+            _ptr(yt, F32P),
+            _ptr(slots, I32P),
+            _ptr(self._param_array(), F64P),
+            _ptr(out_tun, F64P),
+            _ptr(info, F64P),
+        )
+        train.consumed = tuning.consumed = True
+        # Raw scores of the tuning rows at the kept tree count (the matrix is gone; these save reading it again).
+        self.tuning_raw = out_tun
+        if not self._handle:
+            self._handle = None
+            raise RuntimeError(f"medsboost training failed: {lib.medsboost_last_error().decode()}")
+        self.info = {
+            "profile": profile,
+            "prevalence": prevalence,
+            "best_iteration": int(info[0]),
+            "trees_trained": int(info[1]),
+            "binning_s": float(info[2]),
+            "boosting_s": float(info[4]),
+            "eval_binning_s": float(info[3]),
+            "subset_s": float(info[5]),
+            "grow_s": float(info[6]),
+            "root_s": float(info[9]),
+            "partition_s": float(info[10]),
+            "split_hist_s": float(info[11] + info[12]),
+            "score_s": float(info[7]),
+            "index_s": float(info[15]),
+        }
+        return self
+
+    def binning_params(self, prevalence: float) -> dict:
+        """``max_bin`` and ``threads`` a :class:`BinnedMatrix` needs for training data of this prevalence."""
+        name = ("low_prevalence" if prevalence <= LOW_PREVALENCE_MAX else "standard") if self.profile == "auto" else self.profile
+        return {"max_bin": int(self._profile_values(name)["max_bin"]), "threads": int(self.params["threads"])}
 
     def predict_raw(self, X) -> np.ndarray:
         """Log-odds for each row of X (same column layout as training)."""
