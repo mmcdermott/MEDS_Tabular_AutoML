@@ -113,14 +113,14 @@ class MedsBoostModel(GradientBoostedTreesModel):
                 f"{medsboost.NOT_BUILT} Or choose a launcher that needs no compiled library, e.g. "
                 "model_launcher=lightgbm."
             )
-        if not self.keep_data_in_memory:
-            logger.warning("medsboost loads the data in memory; ignoring keep_data_in_memory=False.")
         start = time.perf_counter()
         self._build_iterators()
         if self._stream_binned():
             self._build_binned()
             logger.info(f"medsboost: binned train/tuning shard by shard in {time.perf_counter() - start:.1f}s")
             return
+        if not self.keep_data_in_memory:
+            logger.warning("medsboost loads the data in memory; ignoring keep_data_in_memory=False.")
         self._set_data(
             self.itrain.get_data(),
             self.ituning.get_data(),
