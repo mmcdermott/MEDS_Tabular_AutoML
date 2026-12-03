@@ -129,12 +129,16 @@ from __future__ import annotations
 import contextlib
 import ctypes as ct
 import importlib.util
+import logging
+import math
 import os
 from functools import cache
 from pathlib import Path
 
 import numpy as np
 import scipy.sparse as sp
+
+logger = logging.getLogger(__name__)
 
 NOT_BUILT = (
     "medsboost is not built. The compiled wheels (`pip install meds-tab` on Linux, Windows or Apple-silicon "
@@ -204,11 +208,83 @@ def library_path() -> Path:
     return Path(spec.origin)
 
 
-def default_threads() -> int:
-    """Threads used for ``threads=0``: ``OMP_NUM_THREADS`` when set, else the CPUs this process may run on.
+def _env_int(name: str) -> int | None:
+    with contextlib.suppress(ValueError):
+        n = int(os.environ.get(name, "").split(",")[0].split("(")[0])
+        if n > 0:
+            return n
+    return None
 
-    Hydra's joblib launcher starts each worker with ``OMP_NUM_THREADS`` set to the CPU count divided by
-    ``hydra.launcher.n_jobs``; honoring it keeps parallel sweep trials from each taking every CPU.
+
+def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = Path("/proc/self/cgroup")) -> int | None:
+    """CPUs allowed by the cgroup CPU quota of this process (containers, Kubernetes, some Slurm setups), rounded
+    up; None without a quota. Reads cgroup v2 ``cpu.max`` along the process's cgroup path, else cgroup v1
+    ``cpu.cfs_quota_us`` / ``cpu.cfs_period_us``.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d); (d / "job" / "step").mkdir(parents=True)
+        ...     _ = (d / "proc").write_text("0::/job/step")
+        ...     _ = (d / "cpu.max").write_text("max 100000")
+        ...     _ = (d / "job" / "cpu.max").write_text("250000 100000")
+        ...     _cgroup_cpu_quota(d, d / "proc")
+        3
+        >>> _cgroup_cpu_quota(Path("/nonexistent"), Path("/nonexistent/proc")) is None
+        True
+    """
+    limits = []
+    with contextlib.suppress(OSError, ValueError):
+        rel = ""
+        for line in proc_cgroup.read_text().splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip().strip("/")
+        d = root / rel if rel else root
+        while True:  # the job's cgroup and every parent up to the root
+            with contextlib.suppress(OSError, ValueError):
+                quota, period = (d / "cpu.max").read_text().split()[:2]
+                if quota != "max":
+                    limits.append(math.ceil(int(quota) / int(period)))
+            if d == root or root not in d.parents:
+                break
+            d = d.parent
+    with contextlib.suppress(OSError, ValueError):
+        quota = int((root / "cpu" / "cpu.cfs_quota_us").read_text())
+        period = int((root / "cpu" / "cpu.cfs_period_us").read_text())
+        if quota > 0 and period > 0:
+            limits.append(math.ceil(quota / period))
+    return max(1, min(limits)) if limits else None
+
+
+def thread_limits() -> dict[str, int]:
+    """Every CPU limit this process can see, by source (sources that do not apply are left out):
+
+    - ``OMP_NUM_THREADS``: set by the user, by Hydra's joblib launcher (CPU count / ``hydra.launcher.n_jobs`` per
+      worker), or by some clusters as a site default;
+    - ``SLURM_CPUS_PER_TASK``, else ``SLURM_CPUS_ON_NODE`` divided by ``SLURM_NTASKS_PER_NODE``: the job's
+      allocation, even when Slurm does not bind the job to its cores;
+    - ``affinity``: the CPUs this process may run on (Slurm core binding, ``taskset``, cpusets);
+    - ``cgroup quota``: a CPU quota without a core set (``docker --cpus``, Kubernetes limits);
+    - ``cpu_count``: every logical CPU of the machine.
+    """
+    lim = {}
+    if (n := _env_int("OMP_NUM_THREADS")) is not None:
+        lim["OMP_NUM_THREADS"] = n
+    if (n := _env_int("SLURM_CPUS_PER_TASK")) is not None:
+        lim["SLURM_CPUS_PER_TASK"] = n
+    elif (n := _env_int("SLURM_CPUS_ON_NODE")) is not None:
+        lim["SLURM_CPUS_ON_NODE"] = max(1, n // (_env_int("SLURM_NTASKS_PER_NODE") or 1))
+    if hasattr(os, "sched_getaffinity"):
+        lim["affinity"] = max(1, len(os.sched_getaffinity(0)))
+    if (n := _cgroup_cpu_quota()) is not None:
+        lim["cgroup quota"] = n
+    lim["cpu_count"] = os.cpu_count() or 1
+    return lim
+
+
+def default_threads() -> int:
+    """Threads used for ``threads=0``: the smallest of the CPU limits in :func:`thread_limits`, so a job given part
+    of a node never runs more threads than its share (more threads than CPUs only slow training and add memory).
 
     Examples:
         >>> from unittest import mock
@@ -218,14 +294,43 @@ def default_threads() -> int:
         >>> with mock.patch.dict(os.environ, {"OMP_NUM_THREADS": "not a number"}):
         ...     default_threads() >= 1
         True
+        >>> env = {k: v for k, v in os.environ.items() if k != "OMP_NUM_THREADS"}
+        >>> with mock.patch.dict(os.environ, {**env, "SLURM_CPUS_PER_TASK": "2"}, clear=True):
+        ...     default_threads() <= 2
+        True
     """
-    with contextlib.suppress(ValueError):
-        n = int(os.environ.get("OMP_NUM_THREADS", "").split(",")[0])
-        if n > 0:
-            return n
-    if hasattr(os, "sched_getaffinity"):
-        return max(1, len(os.sched_getaffinity(0)))
-    return os.cpu_count() or 1
+    return min(thread_limits().values())
+
+
+def resolve_threads(threads: int) -> int:
+    """``threads``, or :func:`default_threads` for 0; logs the choice and the limits it came from, and warns when
+    an explicit count exceeds the CPUs available or when OMP_NUM_THREADS alone holds training far below them."""
+    lim = thread_limits()
+    hw = {k: v for k, v in lim.items() if k != "OMP_NUM_THREADS"}
+    available = min(hw.values())
+    if threads > 0:
+        if threads > available:
+            logger.warning(
+                f"medsboost: threads={threads} but only {available} CPUs are available ({_fmt(hw)}): "
+                "the extra threads slow training down and add memory"
+            )
+        else:
+            logger.info(f"medsboost: {threads} threads (set explicitly; CPU limits {_fmt(lim)})")
+        return threads
+    n = min(lim.values())
+    source = min(lim, key=lim.get)
+    if source == "OMP_NUM_THREADS" and n < available:
+        logger.warning(
+            f"medsboost: OMP_NUM_THREADS={n} limits training to {n} of the {available} available CPUs "
+            f"({_fmt(hw)}); unset it or pass threads to use more"
+        )
+    else:
+        logger.info(f"medsboost: {n} threads (from {source}; CPU limits {_fmt(lim)})")
+    return n
+
+
+def _fmt(lim: dict) -> str:
+    return ", ".join(f"{k} {v}" for k, v in lim.items())
 
 
 def is_available() -> bool:
@@ -394,7 +499,7 @@ class BinnedMatrix:
     def __init__(self, n_columns: int, max_bin: int = 15, sample_k: int = 4096, threads: int = 0):
         lib = library()
         self.n_columns, self.max_bin, self.sample_k = int(n_columns), int(max_bin), int(sample_k)
-        self.threads = int(threads) or default_threads()
+        self.threads = resolve_threads(int(threads or 0))
         self.frozen_from = None
         self._handle = lib.medsboost_binner_new(self.n_columns, self.max_bin, self.sample_k, self.threads)
         if not self._handle:
@@ -552,7 +657,7 @@ class MedsBoost:
                 values = self._profile_values(name)
                 _check_goss(values["goss_top"], values["goss_other"])
         self.params = {
-            "threads": threads or default_threads(),
+            "threads": resolve_threads(int(threads or 0)),
             **{
                 k: resolved[k]
                 for k in ("max_bin", "num_leaves", "min_child_samples", "lambda_l2", "learning_rate")
