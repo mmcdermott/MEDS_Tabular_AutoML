@@ -828,9 +828,6 @@ class MedsBoost:
             raise ValueError(f"slots must have one entry per column ({m}), got {slots.shape}")
         out_tun, info = np.zeros(n_tun), np.zeros(16)
         self.free()
-        grp = np.full(1, -1, np.int32)
-        lib.medsboost_set_groups.argtypes = [I32P, ct.c_int64]
-        lib.medsboost_set_groups(_ptr(grp, I32P), len(grp))
         self._handle = lib.medsboost_train_binned(
             train._handle,
             _ptr(y, F32P),
@@ -861,7 +858,6 @@ class MedsBoost:
             "partition_s": float(info[10]),
             "split_hist_s": float(info[11] + info[12]),
             "score_s": float(info[7]),
-            "index_s": float(info[15]),
         }
         return self
 
