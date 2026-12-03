@@ -39,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1088,8 +1089,47 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
   std::vector<std::vector<uint8_t>> dense;
   int NC = threads;                // chunks in the current layout (cf.size() - 1)
   std::vector<int> cf(NC + 1, 0);  // chunk c covers local features [cf[c], cf[c+1])
-  std::vector<uint32_t>
-      rco;  // rco[c*n+r]: first entry of row r in chunk c (absolute in sv), c <= NC
+  // Row chunk offsets: rel[c*n + r] = first entry of row r in chunk c, relative to the row's start sp[r]
+  // (c = NC: the row's length). 16-bit when every row of the layout has fewer than 65536 entries (always
+  // when the layout has fewer than 65536 columns), else 32-bit; offsets are never absolute, so a layout's
+  // size is not limited.
+  std::vector<uint16_t> rel16;
+  std::vector<uint32_t> rel32;
+  bool wide = false;
+  struct RowSlices {  // row r's entries of one chunk: sv[beg(r), end(r))
+    const int64_t* sp;
+    const uint16_t *b16, *e16;
+    const uint32_t *b32, *e32;
+    bool wide;
+    int64_t beg(int64_t i) const {
+      return sp[i] + (wide ? static_cast<int64_t>(b32[i]) : static_cast<int64_t>(b16[i]));
+    }
+    int64_t end(int64_t i) const {
+      return sp[i] + (wide ? static_cast<int64_t>(e32[i]) : static_cast<int64_t>(e16[i]));
+    }
+    void prefetch(int64_t i) const {
+      MEDSBOOST_PREFETCH(sp + i);
+      if (wide) {
+        MEDSBOOST_PREFETCH(b32 + i);
+        MEDSBOOST_PREFETCH(e32 + i);
+      } else {
+        MEDSBOOST_PREFETCH(b16 + i);
+        MEDSBOOST_PREFETCH(e16 + i);
+      }
+    }
+  };
+  auto slices = [&](int c) {
+    RowSlices rs{sp.data(), nullptr, nullptr, nullptr, nullptr, wide};
+    const size_t o = static_cast<size_t>(c) * n;
+    if (wide) {
+      rs.b32 = rel32.data() + o;
+      rs.e32 = rs.b32 + n;
+    } else {
+      rs.b16 = rel16.data() + o;
+      rs.e16 = rs.b16 + n;
+    }
+    return rs;
+  };
   double t_subset = 0, t_grow = 0, t_score = 0, t_root = 0, t_part = 0, t_big = 0, t_small = 0;
   int64_t n_big = 0, n_small = 0;
   auto t_trees = Clock::now();
@@ -1099,7 +1139,9 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
     std::vector<int> used, loc, cf;
     std::vector<int64_t> off, sp;
     std::vector<uint16_t> sv;
-    std::vector<uint32_t> rco;
+    std::vector<uint16_t> rel16;
+    std::vector<uint32_t> rel32;
+    bool wide = false;
     int L = 0;
     int64_t total_bins = 0;
   };
@@ -1112,12 +1154,14 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
     off.swap(lay.off);
     sp.swap(lay.sp);
     sv.swap(lay.sv);
-    rco.swap(lay.rco);
+    rel16.swap(lay.rel16);
+    rel32.swap(lay.rel32);
+    std::swap(wide, lay.wide);
     NC = std::max<int>(1, static_cast<int>(cf.size()) - 1);
     std::swap(L, lay.L);
     std::swap(total_bins, lay.total_bins);
   };
-  // Subset (sp, sv), chunks (cf) and row chunk offsets (rco) for `used`.
+  // Subset (sp, sv), chunks (cf) and row chunk offsets (rel16 / rel32) for `used`.
   auto build_current = [&]() {
     L = static_cast<int>(used.size());
     std::fill(loc.begin(), loc.end(), -1);
@@ -1148,67 +1192,89 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
       if (cf.back() != L) cf.push_back(L);
     }
     NC = static_cast<int>(cf.size()) - 1;
-    // Per-(chunk, row) counts, then row starts (sp) and row chunk offsets (rco); entries ascend by
-    // local feature within each row.
-    std::vector<int64_t> cnt(static_cast<size_t>(NC) * n, 0);
+    // Per-(chunk, row) entry counts, turned in place into offsets relative to the row's start (table NC: the
+    // row's length), then row starts (sp); entries ascend by local feature within each row. The counters are
+    // the offset table itself: 16-bit when the layout has fewer than 65536 columns (a row has at most one
+    // entry per column, so nothing can overflow), else 32-bit, narrowed to 16-bit when the longest row allows.
+    const size_t tn = static_cast<size_t>(NC + 1) * n;
+    auto count_into = [&](auto* T) {
+      using U = std::remove_reference_t<decltype(*T)>;
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int c = 0; c < NC; ++c) {
-      int64_t* ct = cnt.data() + static_cast<size_t>(c) * n;
-      for (int l = cf[c]; l < cf[c + 1]; ++l)
-        st.each(csc_ptr[used[l]], csc_ptr[used[l] + 1], [&](int64_t j, int64_t r) {
-          if (col_bins[j] != 255) ++ct[r];
-        });
+      for (int c = 0; c < NC; ++c) {
+        U* ct = T + static_cast<size_t>(c) * n;
+        for (int l = cf[c]; l < cf[c + 1]; ++l)
+          st.each(csc_ptr[used[l]], csc_ptr[used[l] + 1], [&](int64_t j, int64_t r) {
+            if (col_bins[j] != 255) ++ct[r];
+          });
+      }
+#pragma omp parallel for schedule(static)
+      for (int64_t r = 0; r < n; ++r) {
+        int64_t rt = 0;
+        for (int c = 0; c < NC; ++c) {
+          const int64_t v = T[static_cast<size_t>(c) * n + r];
+          T[static_cast<size_t>(c) * n + r] = static_cast<U>(rt);
+          rt += v;
+        }
+        T[static_cast<size_t>(NC) * n + r] = static_cast<U>(rt);
+      }
+    };
+    std::vector<uint16_t>().swap(rel16);
+    std::vector<uint32_t>().swap(rel32);
+    if (L < 65536) {
+      rel16.resize(tn);
+      count_into(rel16.data());
+      wide = false;
+    } else {
+      rel32.resize(tn);
+      count_into(rel32.data());
+      int64_t longest = 0;
+      for (int64_t r = 0; r < n; ++r)
+        longest = std::max<int64_t>(longest, rel32[static_cast<size_t>(NC) * n + r]);
+      wide = longest >= 65536;
+      if (!wide) {
+        rel16.resize(tn);
+#pragma omp parallel for schedule(static)
+        for (int64_t k = 0; k < static_cast<int64_t>(tn); ++k) rel16[k] = static_cast<uint16_t>(rel32[k]);
+        std::vector<uint32_t>().swap(rel32);
+      }
     }
     sp.assign(n + 1, 0);
-    for (int64_t r = 0; r < n; ++r) {
-      int64_t rt = 0;
-      for (int c = 0; c < NC; ++c) {
-        const int64_t v = cnt[static_cast<size_t>(c) * n + r];
-        cnt[static_cast<size_t>(c) * n + r] = rt;
-        rt += v;
-      }
-      sp[r + 1] = rt;
-    }
-    for (int64_t r = 0; r < n; ++r) sp[r + 1] += sp[r];
-    // rco holds 32-bit offsets into sv; refuse layouts they cannot address instead of wrapping.
-    if (sp[n] > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-      throw std::length_error(
-          "medsboost supports at most 4294967295 non-zero training entries per column layout, "
-          "got " +
-          std::to_string(sp[n]) +
-          "; raise tabularization.min_code_inclusion_count, use fewer windows or aggregations, or "
-          "train on fewer rows");
-    rco.resize(static_cast<size_t>(n) * (NC + 1));
-#pragma omp parallel for schedule(static)
-    for (int64_t r = 0; r < n; ++r) {
-      for (int c = 0; c < NC; ++c)
-        rco[static_cast<size_t>(c) * n + r] =
-            static_cast<uint32_t>(sp[r] + cnt[static_cast<size_t>(c) * n + r]);
-      rco[static_cast<size_t>(NC) * n + r] = static_cast<uint32_t>(sp[r + 1]);
-    }
+    for (int64_t r = 0; r < n; ++r)
+      sp[r + 1] = sp[r] + (wide ? static_cast<int64_t>(rel32[static_cast<size_t>(NC) * n + r])
+                                : static_cast<int64_t>(rel16[static_cast<size_t>(NC) * n + r]));
     sv.resize(sp[n]);
+    auto scatter = [&](auto* T) {
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int c = 0; c < NC; ++c) {
-      // Row-blocked scatter: walk the chunk's columns block by block (columns are sorted by row),
-      // so writes stay within a cache-sized window of sv.
-      int64_t* pt = cnt.data() + static_cast<size_t>(c) * n;
-      const int la = cf[c], lb = cf[c + 1];
-      const int64_t base = off[la];
-      std::vector<ColStore::Cursor> cur(lb - la);
-      for (int l = la; l < lb; ++l) cur[l - la] = st.cursor(csc_ptr[used[l]], csc_ptr[used[l] + 1]);
-      constexpr int64_t kRowBlock = 1024;
-      for (int64_t r0 = 0; r0 < n; r0 += kRowBlock) {
-        const int64_t r1 = std::min(n, r0 + kRowBlock);
-        for (int l = la; l < lb; ++l) {
-          ColStore::Cursor& cu = cur[l - la];
-          for (; cu.j < cu.je && cu.row < r1; st.next(cu))
-            if (col_bins[cu.j] != 255) {
-              const int64_t r = cu.row;
-              sv[sp[r] + pt[r]++] = static_cast<uint16_t>(off[l] - base + col_bins[cu.j]);
-            }
+      for (int c = 0; c < NC; ++c) {
+        // Row-blocked scatter: walk the chunk's columns block by block (columns are sorted by row),
+        // so writes stay within a cache-sized window of sv. Table c is the chunk's write cursor.
+        auto* pt = T + static_cast<size_t>(c) * n;
+        const int la = cf[c], lb = cf[c + 1];
+        const int64_t base = off[la];
+        std::vector<ColStore::Cursor> cur(lb - la);
+        for (int l = la; l < lb; ++l) cur[l - la] = st.cursor(csc_ptr[used[l]], csc_ptr[used[l] + 1]);
+        constexpr int64_t kRowBlock = 1024;
+        for (int64_t r0 = 0; r0 < n; r0 += kRowBlock) {
+          const int64_t r1 = std::min(n, r0 + kRowBlock);
+          for (int l = la; l < lb; ++l) {
+            ColStore::Cursor& cu = cur[l - la];
+            for (; cu.j < cu.je && cu.row < r1; st.next(cu))
+              if (col_bins[cu.j] != 255) {
+                const int64_t r = cu.row;
+                sv[sp[r] + pt[r]++] = static_cast<uint16_t>(off[l] - base + col_bins[cu.j]);
+              }
+          }
         }
       }
-    }
+      // Each cursor table now holds the next chunk's starts: shift the tables back by one chunk (table NC,
+      // the row lengths, gets table NC - 1, which now holds them too).
+      std::memmove(T + n, T, sizeof(*T) * static_cast<size_t>(NC) * n);
+      std::fill(T, T + n, 0);
+    };
+    if (wide)
+      scatter(rel32.data());
+    else
+      scatter(rel16.data());
   };
   for (int it = 0; it < max_rounds; ++it) {
     auto ts = Clock::now();
@@ -1385,7 +1451,7 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
       root.parent_node = -1;
       root.is_left = false;
       // Root histogram by row streaming: chunk c's thread walks the bagged rows in ascending order
-      // and reads each row's slice of chunk c (rco), so reads are sequential and per-bin sums keep
+      // and reads each row's slice of chunk c (slices(c)), so reads are sequential and per-bin sums keep
       // the row order.
       std::vector<Split> cb(NC);
       std::vector<std::vector<int>> cact(NC);
@@ -1397,17 +1463,13 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
         HB* hist = root.hist.data();
         HB* hc = hist + blo;  // the chunk's slice (sv ids are local to it)
         std::memset(static_cast<void*>(hist + blo), 0, sizeof(HB) * (bhi - blo));
-        const uint32_t* rs = rco.data() + static_cast<size_t>(c) * n;  // row starts in chunk c
-        const uint32_t* re = rs + n;                                   // row ends
+        const RowSlices rsl = slices(c);  // rows' slices of chunk c
         for (int64_t k = 0; k < mr; ++k) {
-          if (k + 16 < mr) {
-            MEDSBOOST_PREFETCH(rs + ord0[k + 16]);
-            MEDSBOOST_PREFETCH(re + ord0[k + 16]);
-          }
-          if (k + 8 < mr) MEDSBOOST_PREFETCH(sv.data() + rs[ord0[k + 8]]);
+          if (k + 16 < mr) rsl.prefetch(ord0[k + 16]);
+          if (k + 8 < mr) MEDSBOOST_PREFETCH(sv.data() + rsl.beg(ord0[k + 8]));
           const int64_t i = ord0[k];
-          const uint16_t* p = sv.data() + rs[i];
-          const uint16_t* e = sv.data() + re[i];
+          const uint16_t* p = sv.data() + rsl.beg(i);
+          const uint16_t* e = sv.data() + rsl.end(i);
           const double gi = gh[2 * i], hi = gh[2 * i + 1];
           for (; p < e; ++p) {
             hc[*p].g += gi;
@@ -1490,19 +1552,15 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
         }
         st.each_par(csc_ptr[gf], csc_ptr[gf + 1], col_par, [&](int64_t, int64_t r) { flag[r] = 0; });
       } else {
-        const uint32_t* rs = rco.data() + static_cast<size_t>(lc) * n;
-        const uint32_t* re = rs + n;
+        const RowSlices rsl = slices(lc);
 #pragma omp parallel for schedule(static) if (par_search)
         for (int64_t k = 0; k < np; ++k) {
-          if (k + 16 < np) {
-            MEDSBOOST_PREFETCH(rs + order[P.begin + k + 16]);
-            MEDSBOOST_PREFETCH(re + order[P.begin + k + 16]);
-          }
-          if (k + 8 < np) MEDSBOOST_PREFETCH(sv.data() + rs[order[P.begin + k + 8]]);
+          if (k + 16 < np) rsl.prefetch(order[P.begin + k + 16]);
+          if (k + 8 < np) MEDSBOOST_PREFETCH(sv.data() + rsl.beg(order[P.begin + k + 8]));
           const int64_t i = order[P.begin + k];
           // Search only the row's slice of the feature's chunk.
-          const uint16_t* a = sv.data() + rs[i];
-          const uint16_t* b = sv.data() + re[i];
+          const uint16_t* a = sv.data() + rsl.beg(i);
+          const uint16_t* b = sv.data() + rsl.end(i);
           const uint16_t* q = std::lower_bound(a, b, flo);
           const int bin = (q != b && *q < fhi) ? static_cast<int>(*q - flo) : f.zero_bin;
           dir[k] = bin <= s.thr ? 1 : 0;
@@ -1585,22 +1643,19 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
         }
         // Entries of inactive features of this chunk land in never-read slots of the buffer:
         // harmless.
-        const uint32_t* rs = rco.data() + static_cast<size_t>(c) * n;  // row starts in chunk c
-        const uint32_t* re = rs + n;                                   // row ends
+        const RowSlices rsl = slices(c);  // rows' slices of chunk c
         for (int64_t k = S.begin; k < S.end; ++k) {
-          if (k + 16 < S.end) {
-            MEDSBOOST_PREFETCH(rs + ord[k + 16]);
-            MEDSBOOST_PREFETCH(re + ord[k + 16]);
-          }
+          if (k + 16 < S.end) rsl.prefetch(ord[k + 16]);
           if (k + 8 < S.end) {
             const int64_t i8 = ord[k + 8];
-            MEDSBOOST_PREFETCH(sv.data() + rs[i8]);
-            MEDSBOOST_PREFETCH(sv.data() + rs[i8] + 32);
+            const uint16_t* p8 = sv.data() + rsl.beg(i8);
+            MEDSBOOST_PREFETCH(p8);
+            MEDSBOOST_PREFETCH(p8 + 32);
             MEDSBOOST_PREFETCH(gh.data() + 2 * i8);
           }
           const int64_t i = ord[k];
-          const uint16_t* p = sv.data() + rs[i];
-          const uint16_t* b = sv.data() + re[i];
+          const uint16_t* p = sv.data() + rsl.beg(i);
+          const uint16_t* b = sv.data() + rsl.end(i);
           const double gi = gh[2 * i], hi = gh[2 * i + 1];
           for (; p < b; ++p) {
             hsc[*p].g += gi;
@@ -1704,8 +1759,9 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
               static_cast<int>(std::upper_bound(cf.begin(), cf.end(), l) - cf.begin()) - 1;
           const uint16_t flo = static_cast<uint16_t>(off[l] - off[cf[lc]]),
                          fhi = static_cast<uint16_t>(off[l + 1] - off[cf[lc]]);
-          const uint16_t* a = sv.data() + rco[static_cast<size_t>(lc) * n + i];
-          const uint16_t* b = sv.data() + rco[static_cast<size_t>(lc + 1) * n + i];
+          const RowSlices rsl = slices(lc);
+          const uint16_t* a = sv.data() + rsl.beg(i);
+          const uint16_t* b = sv.data() + rsl.end(i);
           const uint16_t* q = std::lower_bound(a, b, flo);
           const int bin =
               (q != b && *q < fhi) ? static_cast<int>(*q - flo) : feats[tn.feat].zero_bin;
