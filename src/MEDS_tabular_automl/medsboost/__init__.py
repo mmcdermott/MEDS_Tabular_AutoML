@@ -420,6 +420,20 @@ def library() -> ct.CDLL:
     lib.medsboost_binner_free.argtypes = [ct.c_void_p]
     lib.medsboost_train_binned.restype = ct.c_void_p
     lib.medsboost_train_binned.argtypes = [ct.c_void_p, F32P, ct.c_void_p, F32P, I32P, F64P, F64P, F64P]
+    lib.medsboost_train_rows.restype = ct.c_void_p
+    lib.medsboost_train_rows.argtypes = [
+        ct.c_void_p,
+        I64P,
+        ct.c_int64,
+        F32P,
+        I64P,
+        ct.c_int64,
+        F32P,
+        I32P,
+        F64P,
+        F64P,
+        F64P,
+    ]
     return lib
 
 
@@ -839,28 +853,14 @@ class MedsBoost:
             raise ValueError("fit_binned needs a finished training BinnedMatrix and a finished frozen() one")
         if train.consumed or tuning.consumed:
             raise ValueError("these BinnedMatrix objects were already used by fit_binned")
-        lib = library()
-        n, m = train.n_rows, train.n_columns
-        n_tun = tuning.n_rows
         y = np.ascontiguousarray(y_train, dtype=np.float32)
         yt = np.ascontiguousarray(y_tuning, dtype=np.float32)
-        if len(y) != n or len(yt) != n_tun:
-            raise ValueError(f"labels: {len(y)} / {len(yt)} for {n} / {n_tun} rows")
-        if n_tun == 0:
-            raise ValueError("the tuning split is empty")
-        prevalence = float(y.mean()) if len(y) else 0.0
-        profile = self._resolve_profile(prevalence)
-        if int(self.params["max_bin"]) != train.max_bin:
-            raise ValueError(
-                f"the matrices were binned with max_bin={train.max_bin}, the {profile} profile uses "
-                f"{self.params['max_bin']}: build them with MedsBoost.binning_params(prevalence)"
-            )
-        slots = np.arange(m, dtype=np.int32) if slots is None else np.ascontiguousarray(slots, dtype=np.int32)
-        if slots.shape != (m,):
-            raise ValueError(f"slots must have one entry per column ({m}), got {slots.shape}")
-        out_tun, info = np.zeros(n_tun), np.zeros(16)
+        if len(y) != train.n_rows or len(yt) != tuning.n_rows:
+            raise ValueError(f"labels: {len(y)} / {len(yt)} for {train.n_rows} / {tuning.n_rows} rows")
+        profile, prevalence, slots = self._binned_setup(train, y, yt, slots)
+        out_tun, info = np.zeros(len(yt)), np.zeros(16)
         self.free()
-        self._handle = lib.medsboost_train_binned(
+        self._handle = library().medsboost_train_binned(
             train._handle,
             _ptr(y, F32P),
             tuning._handle,
@@ -871,11 +871,94 @@ class MedsBoost:
             _ptr(info, F64P),
         )
         train.consumed = tuning.consumed = True
+        return self._binned_done(out_tun, info, profile, prevalence)
+
+    def fit_binned_rows(
+        self, train: BinnedMatrix, y, fit_rows, stop_rows, slots: np.ndarray | None = None
+    ) -> MedsBoost:
+        """:meth:`fit` on some rows of a training :class:`BinnedMatrix`, which stays usable (the members of an
+        ensemble share it): trains on ``fit_rows`` and early-stops on ``stop_rows`` (disjoint row indices;
+        ``y`` has one label per row of the matrix). Costs one compact copy of the fit rows while training.
+
+        With few distinct values per column (each its own bin, whichever rows the bins come from), this is
+        :meth:`fit` on those rows:
+
+        Examples:
+            >>> X = sp.random(600, 40, density=0.3, format="csr", random_state=0, dtype=np.float32)
+            >>> X.data = np.ceil(X.data * 6)
+            >>> y = (X[:, 0].toarray().ravel() + X[:, 1].toarray().ravel() > 4).astype(np.float32)
+            >>> tr = BinnedMatrix(40, max_bin=15, threads=2)
+            >>> tr.add(X[:500])
+            >>> tr.finish()
+            >>> kw = dict(threads=2, num_leaves=15, min_child_samples=5, max_rounds=40, early_stopping=10)
+            >>> stop_rows = np.arange(0, 500, 5)
+            >>> fit_rows = np.setdiff1d(np.arange(500), stop_rows)
+            >>> m1 = MedsBoost(**kw).fit_binned_rows(tr, y[:500], fit_rows, stop_rows)
+            >>> m2 = MedsBoost(**kw).fit(X[fit_rows], y[fit_rows], X[stop_rows], y[stop_rows])
+            >>> bool(np.array_equal(m1.predict_raw(X[500:]), m2.predict_raw(X[500:])))
+            True
+            >>> m3 = MedsBoost(**kw).fit_binned_rows(tr, y[:500], fit_rows, stop_rows)  # reusable
+            >>> bool(np.array_equal(m1.predict_raw(X[500:]), m3.predict_raw(X[500:])))
+            True
+        """
+        if not train.finished or train.frozen_from is not None or train.consumed:
+            raise ValueError("fit_binned_rows needs a finished training BinnedMatrix not given to fit_binned")
+        y = np.asarray(y, dtype=np.float32)
+        if len(y) != train.n_rows:
+            raise ValueError(f"labels: {len(y)} for {train.n_rows} rows")
+        fit_rows = np.ascontiguousarray(fit_rows, dtype=np.int64)
+        stop_rows = np.ascontiguousarray(stop_rows, dtype=np.int64)
+        for rows in (fit_rows, stop_rows):
+            if len(rows) and (rows[0] < 0 or rows[-1] >= len(y) or np.any(np.diff(rows) <= 0)):
+                raise ValueError("fit_rows and stop_rows must be ascending, distinct and in range")
+        if np.intersect1d(fit_rows, stop_rows, assume_unique=True).size:
+            raise ValueError("fit_rows and stop_rows must be disjoint")
+        y_fit = np.ascontiguousarray(y[fit_rows])
+        y_stop = np.ascontiguousarray(y[stop_rows])
+        profile, prevalence, slots = self._binned_setup(train, y_fit, y_stop, slots)
+        out_stop, info = np.zeros(len(stop_rows)), np.zeros(16)
+        self.free()
+        self._handle = library().medsboost_train_rows(
+            train._handle,
+            _ptr(fit_rows, I64P),
+            len(fit_rows),
+            _ptr(y_fit, F32P),
+            _ptr(stop_rows, I64P),
+            len(stop_rows),
+            _ptr(y_stop, F32P),
+            _ptr(slots, I32P),
+            _ptr(self._param_array(), F64P),
+            _ptr(out_stop, F64P),
+            _ptr(info, F64P),
+        )
+        return self._binned_done(out_stop, info, profile, prevalence)
+
+    def _binned_setup(self, train: BinnedMatrix, y_fit, y_stop, slots) -> tuple[str, float, np.ndarray]:
+        """Resolves the profile for these training labels and checks it against the matrix's bins; returns
+        (profile, prevalence, slots as int32)."""
+        if len(y_stop) == 0:
+            raise ValueError("the early-stopping rows are empty")
+        prevalence = float(np.mean(y_fit)) if len(y_fit) else 0.0
+        profile = self._resolve_profile(prevalence)
+        if int(self.params["max_bin"]) != train.max_bin:
+            raise ValueError(
+                f"the matrix was binned with max_bin={train.max_bin}, the {profile} profile uses "
+                f"{self.params['max_bin']}: build it with MedsBoost.binning_params(prevalence)"
+            )
+        m = train.n_columns
+        slots = np.arange(m, dtype=np.int32) if slots is None else np.ascontiguousarray(slots, dtype=np.int32)
+        if slots.shape != (m,):
+            raise ValueError(f"slots must have one entry per column ({m}), got {slots.shape}")
+        return profile, prevalence, slots
+
+    def _binned_done(
+        self, out_stop: np.ndarray, info: np.ndarray, profile: str, prevalence: float
+    ) -> MedsBoost:
         if not self._handle:
             self._handle = None
-            raise RuntimeError(f"medsboost training failed: {lib.medsboost_last_error().decode()}")
-        # Raw tuning scores at the kept tree count: the tuning matrix is gone, these save reading it again.
-        self.tuning_raw = out_tun
+            raise RuntimeError(f"medsboost training failed: {library().medsboost_last_error().decode()}")
+        # Raw scores of the early-stopping rows at the kept tree count (saves reading them again).
+        self.tuning_raw = out_stop
         self.info = self._info(info, profile, prevalence)
         return self
 
