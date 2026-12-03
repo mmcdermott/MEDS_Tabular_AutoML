@@ -117,7 +117,9 @@ class MedsBoostModel(GradientBoostedTreesModel):
         self._build_iterators()
         if self._stream_binned():
             self._build_binned()
-            logger.info(f"medsboost: binned train/tuning shard by shard in {time.perf_counter() - start:.1f}s")
+            logger.info(
+                f"medsboost: binned train/tuning shard by shard in {time.perf_counter() - start:.1f}s"
+            )
             return
         if not self.keep_data_in_memory:
             logger.warning("medsboost loads the data in memory; ignoring keep_data_in_memory=False.")
@@ -147,36 +149,36 @@ class MedsBoostModel(GradientBoostedTreesModel):
     def _build_binned(self):
         """Bins the train and tuning splits shard by shard into medsboost's compact store: the float matrices
         never exist whole (held-out and tuning predictions read their shards again, one at a time)."""
+        # The bins depend on the profile, so on the training prevalence: read the labels first.
         labels = self.itrain._load_labels()
-        y_train = np.concatenate([np.asarray(labels[s]) for s in self.itrain._data_shards]).astype(np.float32)
-        prevalence = float(y_train.mean()) if len(y_train) else 0.0
+        y_all = np.concatenate([np.asarray(labels[s]) for s in self.itrain._data_shards])
+        prevalence = float(y_all.mean()) if len(y_all) else 0.0
         bp = MedsBoost(**self._model_params()).binning_params(prevalence)
         sample_k = int(self.cfg.get("bin_sample_k") or 4096)
         self.slots = column_slots(self.itrain)
         train = BinnedMatrix(len(self.slots), max_bin=bp["max_bin"], sample_k=sample_k, threads=bp["threads"])
-        ys = []
-        for i in range(len(self.itrain._data_shards)):
-            X, y = self.itrain.get_data_shards(i)
-            train.add(X)
-            ys.append(np.asarray(y, dtype=np.float32))
-            del X
-        train.finish()
-        y_train = np.concatenate(ys)
+        y_train = self._add_shards(self.itrain, train)
         min_nnz = int(self.cfg.get("min_column_nnz") or 0)
         if min_nnz > 1:
             usable = train.drop_rare(min_nnz)
             logger.info(f"medsboost: {usable} usable columns of {len(self.slots)} (min_column_nnz={min_nnz})")
         tuning = BinnedMatrix.frozen(train)
+        y_tuning = self._add_shards(self.ituning, tuning)
+        logger.info(f"medsboost: binned store {train.stats}")
+        self.binned = (train, y_train, tuning, y_tuning)
+        self.groups = None
+
+    @staticmethod
+    def _add_shards(it: TabularDataset, matrix: BinnedMatrix) -> np.ndarray:
+        """Adds a split's shards to a BinnedMatrix one at a time, then finishes it; returns the labels."""
         ys = []
-        for i in range(len(self.ituning._data_shards)):
-            X, y = self.ituning.get_data_shards(i)
-            tuning.add(X)
+        for i in range(len(it._data_shards)):
+            X, y = it.get_data_shards(i)
+            matrix.add(X)
             ys.append(np.asarray(y, dtype=np.float32))
             del X
-        tuning.finish()
-        logger.info(f"medsboost: binned store {train.stats}")
-        self.binned = (train, y_train, tuning, np.concatenate(ys))
-        self.groups = None
+        matrix.finish()
+        return np.concatenate(ys)
 
     def _predict_shards(self, it: TabularDataset) -> tuple[np.ndarray, np.ndarray]:
         """Labels and probabilities of a split, reading and scoring one shard at a time."""
@@ -331,7 +333,11 @@ class MedsBoostModel(GradientBoostedTreesModel):
         """Returns labels and predicted probabilities."""
         if split == meds.tuning_split and getattr(self, "tuning_scores", None) is not None:
             return self.tuning_scores
-        if self.dtrain is None and self.itrain is not None and split in (meds.tuning_split, meds.held_out_split):
+        if (
+            self.dtrain is None
+            and self.itrain is not None
+            and split in (meds.tuning_split, meds.held_out_split)
+        ):
             return self._predict_shards(self.ituning if split == meds.tuning_split else self.iheld_out)
         if split == meds.tuning_split:
             X, y = self.dtuning

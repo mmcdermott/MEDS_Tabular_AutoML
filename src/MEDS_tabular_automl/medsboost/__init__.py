@@ -210,16 +210,18 @@ def library_path() -> Path:
 
 def _env_int(name: str) -> int | None:
     with contextlib.suppress(ValueError):
-        n = int(os.environ.get(name, "").split(",")[0].split("(")[0])
+        n = int(os.environ.get(name, "").split(",")[0])  # OMP_NUM_THREADS may list nested levels: "4,2"
         if n > 0:
             return n
     return None
 
 
-def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = Path("/proc/self/cgroup")) -> int | None:
-    """CPUs allowed by the cgroup CPU quota of this process (containers, Kubernetes, some Slurm setups), rounded
-    up; None without a quota. Reads cgroup v2 ``cpu.max`` along the process's cgroup path, else cgroup v1
-    ``cpu.cfs_quota_us`` / ``cpu.cfs_period_us``.
+def _cgroup_cpu_quota(
+    root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = Path("/proc/self/cgroup")
+) -> int | None:
+    """CPUs allowed by the cgroup CPU quota of this process (containers, Kubernetes, some Slurm setups),
+    rounded up; None without a quota. Reads cgroup v2 ``cpu.max`` along the process's cgroup path, else cgroup
+    v1 ``cpu.cfs_quota_us`` / ``cpu.cfs_period_us``.
 
     Examples:
         >>> import tempfile
@@ -259,8 +261,8 @@ def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = P
 def thread_limits() -> dict[str, int]:
     """Every CPU limit this process can see, by source (sources that do not apply are left out):
 
-    - ``OMP_NUM_THREADS``: set by the user, by Hydra's joblib launcher (CPU count / ``hydra.launcher.n_jobs`` per
-      worker), or by some clusters as a site default;
+    - ``OMP_NUM_THREADS``: set by the user, by Hydra's joblib launcher (CPU count /
+      ``hydra.launcher.n_jobs`` per worker), or by some clusters as a site default;
     - ``SLURM_CPUS_PER_TASK``, else ``SLURM_CPUS_ON_NODE`` divided by ``SLURM_NTASKS_PER_NODE``: the job's
       allocation, even when Slurm does not bind the job to its cores;
     - ``affinity``: the CPUs this process may run on (Slurm core binding, ``taskset``, cpusets);
@@ -283,8 +285,9 @@ def thread_limits() -> dict[str, int]:
 
 
 def default_threads() -> int:
-    """Threads used for ``threads=0``: the smallest of the CPU limits in :func:`thread_limits`, so a job given part
-    of a node never runs more threads than its share (more threads than CPUs only slow training and add memory).
+    """Threads used for ``threads=0``: the smallest of the CPU limits in :func:`thread_limits`, so a job given
+    part of a node never runs more threads than its share (more threads than CPUs only slow training and add
+    memory).
 
     Examples:
         >>> from unittest import mock
@@ -303,30 +306,39 @@ def default_threads() -> int:
 
 
 def resolve_threads(threads: int) -> int:
-    """``threads``, or :func:`default_threads` for 0; logs the choice and the limits it came from, and warns when
-    an explicit count exceeds the CPUs available or when OMP_NUM_THREADS alone holds training far below them."""
+    """``threads``, or :func:`default_threads` for 0; logs the choice and the limits it came from, and warns
+    when an explicit count exceeds the CPUs available or when OMP_NUM_THREADS alone holds training far below
+    them."""
     lim = thread_limits()
     hw = {k: v for k, v in lim.items() if k != "OMP_NUM_THREADS"}
     available = min(hw.values())
     if threads > 0:
         if threads > available:
-            logger.warning(
+            _log_once(
+                logging.WARNING,
                 f"medsboost: threads={threads} but only {available} CPUs are available ({_fmt(hw)}): "
-                "the extra threads slow training down and add memory"
+                "the extra threads slow training down and add memory",
             )
         else:
-            logger.info(f"medsboost: {threads} threads (set explicitly; CPU limits {_fmt(lim)})")
+            _log_once(logging.INFO, f"medsboost: {threads} threads (set explicitly; CPU limits {_fmt(lim)})")
         return threads
     n = min(lim.values())
     source = min(lim, key=lim.get)
     if source == "OMP_NUM_THREADS" and n < available:
-        logger.warning(
+        _log_once(
+            logging.WARNING,
             f"medsboost: OMP_NUM_THREADS={n} limits training to {n} of the {available} available CPUs "
-            f"({_fmt(hw)}); unset it or pass threads to use more"
+            f"({_fmt(hw)}); unset it or pass threads to use more",
         )
     else:
-        logger.info(f"medsboost: {n} threads (from {source}; CPU limits {_fmt(lim)})")
+        _log_once(logging.INFO, f"medsboost: {n} threads (from {source}; CPU limits {_fmt(lim)})")
     return n
+
+
+@cache
+def _log_once(level: int, message: str) -> None:
+    """Logs a thread-count message once per process (every model and matrix resolves its threads)."""
+    logger.log(level, message)
 
 
 def _fmt(lim: dict) -> str:
@@ -470,6 +482,16 @@ def _check_goss(goss_top: float, goss_other: float) -> None:
         raise ValueError("goss_other must be > 0 when goss_top > 0 (the rest would never be sampled)")
 
 
+def _check(lib: ct.CDLL, ok) -> None:
+    """Raises the library's last error when a call failed (a null handle or a false status)."""
+    if not ok:
+        raise RuntimeError(lib.medsboost_last_error().decode())
+
+
+def _csc_ptrs(ptr: np.ndarray, idx: np.ndarray, val: np.ndarray) -> tuple:
+    return _ptr(ptr, I64P), _ptr(idx, I32P), _ptr(val, F32P)
+
+
 class BinnedMatrix:
     """Rows binned shard by shard for :meth:`MedsBoost.fit_binned`, so the float matrix never exists whole.
 
@@ -496,31 +518,36 @@ class BinnedMatrix:
         True
     """
 
-    def __init__(self, n_columns: int, max_bin: int = 15, sample_k: int = 4096, threads: int = 0):
-        lib = library()
-        self.n_columns, self.max_bin, self.sample_k = int(n_columns), int(max_bin), int(sample_k)
-        self.threads = resolve_threads(int(threads or 0))
-        self.frozen_from = None
-        self._handle = lib.medsboost_binner_new(self.n_columns, self.max_bin, self.sample_k, self.threads)
-        if not self._handle:
-            raise RuntimeError(lib.medsboost_last_error().decode())
+    def __init__(
+        self,
+        n_columns: int,
+        max_bin: int = 15,
+        sample_k: int = 4096,
+        threads: int = 0,
+        *,
+        frozen_from: BinnedMatrix | None = None,
+    ):
+        self._handle = None
         self.finished = self.consumed = False
+        self.frozen_from = frozen_from
+        lib = library()
+        if frozen_from is None:
+            self.n_columns, self.max_bin, self.sample_k = int(n_columns), int(max_bin), int(sample_k)
+            self.threads = resolve_threads(int(threads or 0))
+            self._handle = lib.medsboost_binner_new(self.n_columns, self.max_bin, self.sample_k, self.threads)
+        else:
+            if not frozen_from.finished or frozen_from.frozen_from is not None:
+                raise ValueError("frozen() needs a finished training BinnedMatrix")
+            self.n_columns, self.max_bin = frozen_from.n_columns, frozen_from.max_bin
+            self.sample_k = frozen_from.sample_k
+            self.threads = int(threads) or frozen_from.threads
+            self._handle = lib.medsboost_binner_new_frozen(frozen_from._handle, self.threads)
+        _check(lib, self._handle)
 
     @classmethod
     def frozen(cls, train: BinnedMatrix, threads: int = 0) -> BinnedMatrix:
         """An evaluation matrix binned with the bins of a finished training matrix."""
-        if not train.finished or train.frozen_from is not None:
-            raise ValueError("frozen() needs a finished training BinnedMatrix")
-        lib = library()
-        self = cls.__new__(cls)
-        self.n_columns, self.max_bin, self.sample_k = train.n_columns, train.max_bin, train.sample_k
-        self.threads = int(threads) or train.threads
-        self.frozen_from = train
-        self._handle = lib.medsboost_binner_new_frozen(train._handle, self.threads)
-        if not self._handle:
-            raise RuntimeError(lib.medsboost_last_error().decode())
-        self.finished = self.consumed = False
-        return self
+        return cls(train.n_columns, threads=threads, frozen_from=train)
 
     def add(self, X) -> None:
         """Appends a shard of rows (after every row added so far)."""
@@ -533,14 +560,12 @@ class BinnedMatrix:
         ptr, idx = X.indptr.astype(np.int64), X.indices.astype(np.int32, copy=False)
         val = np.ascontiguousarray(X.data, dtype=np.float32)
         lib = library()
-        rc = lib.medsboost_binner_add(self._handle, X.shape[0], _ptr(ptr, I64P), _ptr(idx, I32P), _ptr(val, F32P))
-        if rc != 0:
-            raise RuntimeError(lib.medsboost_last_error().decode())
+        _check(lib, lib.medsboost_binner_add(self._handle, X.shape[0], *_csc_ptrs(ptr, idx, val)) == 0)
 
     def finish(self) -> None:
+        """Ends the matrix: no more rows can be added."""
         lib = library()
-        if lib.medsboost_binner_finish(self._handle) != 0:
-            raise RuntimeError(lib.medsboost_last_error().decode())
+        _check(lib, lib.medsboost_binner_finish(self._handle) == 0)
         self.finished = True
 
     @property
@@ -682,15 +707,39 @@ class MedsBoost:
         base = LOW_PREVALENCE_PROFILE if name == "low_prevalence" else STANDARD_PROFILE
         return {**base, **self._explicit}
 
+    def _profile_name(self, prevalence: float) -> str:
+        if self.profile == "auto":
+            return "low_prevalence" if prevalence <= LOW_PREVALENCE_MAX else "standard"
+        return self.profile
+
     def _resolve_profile(self, prevalence: float) -> str:
         """Sets the profile-dependent params for training data of this prevalence; returns the profile
         used."""
-        if self.profile == "auto":
-            name = "low_prevalence" if prevalence <= LOW_PREVALENCE_MAX else "standard"
-        else:
-            name = self.profile
+        name = self._profile_name(prevalence)
         self.params.update(self._profile_values(name))
         return name
+
+    @staticmethod
+    def _info(info: np.ndarray, profile: str, prevalence: float) -> dict:
+        """The training call's info array as a dict."""
+        return {
+            "profile": profile,
+            "prevalence": prevalence,
+            "best_iteration": int(info[0]),
+            "trees_trained": int(info[1]),
+            "binning_s": float(info[2]),
+            "boosting_s": float(info[4]),
+            # Phase timers of the C++ trainer, in seconds, for profiling: binning the tuning/held-out rows,
+            # building column layouts, growing trees (of which root histograms, partitioning and the
+            # histogram passes of splits) and updating scores.
+            "eval_binning_s": float(info[3]),
+            "subset_s": float(info[5]),
+            "grow_s": float(info[6]),
+            "root_s": float(info[9]),
+            "partition_s": float(info[10]),
+            "split_hist_s": float(info[11] + info[12]),
+            "score_s": float(info[7]),
+        }
 
     def _param_array(self) -> np.ndarray:
         p = self.params
@@ -770,24 +819,7 @@ class MedsBoost:
         if not self._handle:  # null: training failed; the library kept the reason
             self._handle = None
             raise RuntimeError(f"medsboost training failed: {lib.medsboost_last_error().decode()}")
-        self.info = {
-            "profile": profile,
-            "prevalence": prevalence,
-            "best_iteration": int(info[0]),
-            "trees_trained": int(info[1]),
-            "binning_s": float(info[2]),
-            "boosting_s": float(info[4]),
-            # Phase timers of the C++ trainer, in seconds, for profiling: binning the tuning/held-out rows,
-            # building column layouts, growing trees (of which root histograms, partitioning and the
-            # histogram passes of splits) and updating scores.
-            "eval_binning_s": float(info[3]),
-            "subset_s": float(info[5]),
-            "grow_s": float(info[6]),
-            "root_s": float(info[9]),
-            "partition_s": float(info[10]),
-            "split_hist_s": float(info[11] + info[12]),
-            "score_s": float(info[7]),
-        }
+        self.info = self._info(info, profile, prevalence)
         return self
 
     def fit_binned(
@@ -839,32 +871,18 @@ class MedsBoost:
             _ptr(info, F64P),
         )
         train.consumed = tuning.consumed = True
-        # Raw scores of the tuning rows at the kept tree count (the matrix is gone; these save reading it again).
-        self.tuning_raw = out_tun
         if not self._handle:
             self._handle = None
             raise RuntimeError(f"medsboost training failed: {lib.medsboost_last_error().decode()}")
-        self.info = {
-            "profile": profile,
-            "prevalence": prevalence,
-            "best_iteration": int(info[0]),
-            "trees_trained": int(info[1]),
-            "binning_s": float(info[2]),
-            "boosting_s": float(info[4]),
-            "eval_binning_s": float(info[3]),
-            "subset_s": float(info[5]),
-            "grow_s": float(info[6]),
-            "root_s": float(info[9]),
-            "partition_s": float(info[10]),
-            "split_hist_s": float(info[11] + info[12]),
-            "score_s": float(info[7]),
-        }
+        # Raw tuning scores at the kept tree count: the tuning matrix is gone, these save reading it again.
+        self.tuning_raw = out_tun
+        self.info = self._info(info, profile, prevalence)
         return self
 
     def binning_params(self, prevalence: float) -> dict:
-        """``max_bin`` and ``threads`` a :class:`BinnedMatrix` needs for training data of this prevalence."""
-        name = ("low_prevalence" if prevalence <= LOW_PREVALENCE_MAX else "standard") if self.profile == "auto" else self.profile
-        return {"max_bin": int(self._profile_values(name)["max_bin"]), "threads": int(self.params["threads"])}
+        """``max_bin`` and ``threads`` of the :class:`BinnedMatrix` for training data of this prevalence."""
+        max_bin = self._profile_values(self._profile_name(prevalence))["max_bin"]
+        return {"max_bin": int(max_bin), "threads": int(self.params["threads"])}
 
     def predict_raw(self, X) -> np.ndarray:
         """Log-odds for each row of X (same column layout as training)."""

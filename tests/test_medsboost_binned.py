@@ -1,4 +1,4 @@
-"""medsboost trained from BinnedMatrix (streamed, binned shard by shard) inputs."""
+"""Medsboost trained from BinnedMatrix (streamed, binned shard by shard) inputs."""
 
 import numpy as np
 import pytest
@@ -9,7 +9,14 @@ from MEDS_tabular_automl.medsboost import BinnedMatrix, MedsBoost
 
 pytestmark = pytest.mark.skipif(not medsboost.is_available(), reason="medsboost library not built")
 
-KW = dict(threads=2, num_leaves=15, min_child_samples=5, max_rounds=40, early_stopping=10, seed=3)
+KW = {
+    "threads": 2,
+    "num_leaves": 15,
+    "min_child_samples": 5,
+    "max_rounds": 40,
+    "early_stopping": 10,
+    "seed": 3,
+}
 
 
 def data(n=1500, m=60, seed=0):
@@ -53,7 +60,10 @@ def test_sampled_bins_train_and_report_sampled_columns():
     full = MedsBoost(**KW).fit(X[:1000], y[:1000], X[1000:1200], y[1000:1200])
     from sklearn.metrics import roc_auc_score
 
-    a, b = roc_auc_score(y[1200:], m.predict_raw(X[1200:])), roc_auc_score(y[1200:], full.predict_raw(X[1200:]))
+    a, b = (
+        roc_auc_score(y[1200:], m.predict_raw(X[1200:])),
+        roc_auc_score(y[1200:], full.predict_raw(X[1200:])),
+    )
     assert abs(a - b) < 0.05
     assert np.allclose(m.tuning_raw, m.predict_raw(X[1000:1200]))
 

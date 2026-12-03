@@ -23,7 +23,7 @@
 //
 // C ABI (ctypes, MEDS_tabular_automl/medsboost): medsboost_train / medsboost_predict /
 // medsboost_save / medsboost_save_ex / medsboost_load / medsboost_feature_importance /
-// medsboost_free.
+// medsboost_free; streaming input: medsboost_binner_* and medsboost_train_binned.
 #include <omp.h>
 
 #include <algorithm>
@@ -63,6 +63,13 @@ struct Feat {
   int zero_bin = 0;       // bin holding 0 and absent entries
   std::vector<float> ub;  // ub[k]: upper bound of bin k (ascending; last = +inf)
 };
+
+// A column that is never split on (no non-zero values, or dropped): one bin, holding everything.
+void set_unusable(Feat* f) {
+  f->nbin = 1;
+  f->zero_bin = 0;
+  f->ub = {std::numeric_limits<float>::infinity()};
+}
 
 int to_bin(const Feat& f, float v) {
   return static_cast<int>(std::lower_bound(f.ub.begin(), f.ub.end(), v) - f.ub.begin());
@@ -470,12 +477,13 @@ int tree_depth(const Tree& t, int node) {
   return 1 + std::max(tree_depth(t, t.nodes[node].left), tree_depth(t, t.nodes[node].right));
 }
 
-// ---- Compact training column store and streaming binner --------------------------------------------
-// Training needs, per column, its entries' rows (ascending) and bins; never the raw values. Rows are kept
-// either as the caller's int32 CSC indices (medsboost_train: the caller holds them anyway) or compressed:
-// per-column deltas as LEB128 varints (the first entry of a column absolute), ~1-2 bytes instead of 4, with
-// a skip index (byte offset and row of every kSkip-th entry) so loops over a column can be split across
-// threads. A Binner builds the compressed store from row shards, so the float matrix never exists whole.
+// ---- Compact training column store and streaming binner
+// -------------------------------------------- Training needs, per column, its entries' rows
+// (ascending) and bins; never the raw values. Rows are kept either as the caller's int32 CSC
+// indices (medsboost_train: the caller holds them anyway) or compressed: per-column deltas as
+// LEB128 varints (the first entry of a column absolute), ~1-2 bytes instead of 4, with a skip index
+// (byte offset and row of every kSkip-th entry) so loops over a column can be split across threads.
+// A Binner builds the compressed store from row shards, so the float matrix never exists whole.
 
 constexpr int64_t kSkip = 256;
 
@@ -511,8 +519,8 @@ inline uint8_t* write_varint(uint8_t* p, uint32_t v) {
 
 struct ColStore {
   int64_t n = 0, m = 0;
-  std::vector<int64_t> ptr;   // first entry of each column (m + 1)
-  std::vector<uint8_t> bin;   // bin of each entry (255 = zero bin)
+  std::vector<int64_t> ptr;      // first entry of each column (m + 1)
+  std::vector<uint8_t> bin;      // bin of each entry (255 = zero bin)
   const int32_t* raw = nullptr;  // uncompressed rows (caller's), or null
   std::vector<uint8_t> bytes;    // compressed rows
   std::vector<int64_t> bpos;     // byte offset of entry k * kSkip
@@ -622,11 +630,11 @@ struct ColStore {
   }
 };
 
-// Streaming binner: add() row shards (CSC, local rows) in order, then finish() -> ColStore + bins per column.
-// A column buffers its first values (rows, floats) until it has sample_k of them; its bins are then made from
-// those values (exactly as from all of them when the column has fewer than sample_k non-zero values in
-// total) and every later value is binned on arrival. A frozen binner (evaluation rows) uses given bins and
-// keeps only non-zero-bin entries.
+// Streaming binner: add() row shards (CSC, local rows) in order, then finish() -> ColStore + bins
+// per column. A column buffers its first values (rows, floats) until it has sample_k of them; its
+// bins are then made from those values (exactly as from all of them when the column has fewer than
+// sample_k non-zero values in total) and every later value is binned on arrival. A frozen binner
+// (evaluation rows) uses given bins and keeps only non-zero-bin entries.
 struct Binner {
   int64_t m = 0, n = 0, sample_k = 4096, nnz_in = 0;
   int max_bin = 15, threads = 1;
@@ -637,7 +645,7 @@ struct Binner {
   std::vector<std::vector<float>> buf_val;
   struct Block {  // one add(): entries of the columns that have some, in column order
     std::vector<int32_t> cols;
-    std::vector<int64_t> eoff, boff;   // entry / byte offsets per listed column (+1)
+    std::vector<int64_t> eoff, boff;    // entry / byte offsets per listed column (+1)
     std::vector<uint32_t> first, last;  // first / last row per listed column
     std::vector<uint8_t> bytes, bins;
   };
@@ -646,12 +654,21 @@ struct Binner {
   double t_add = 0, t_finish = 0;
 
   Binner(int64_t m_cols, int max_bin_, int64_t sample_k_, int threads_)
-      : m(m_cols), sample_k(std::max<int64_t>(1, sample_k_)), max_bin(std::min(255, max_bin_)),
-        threads(std::max(1, threads_)), feats(m_cols), settled(m_cols, 0), buf_row(m_cols),
+      : m(m_cols),
+        sample_k(std::max<int64_t>(1, sample_k_)),
+        max_bin(std::min(255, max_bin_)),
+        threads(std::max(1, threads_)),
+        feats(m_cols),
+        settled(m_cols, 0),
+        buf_row(m_cols),
         buf_val(m_cols) {}
   Binner(const Binner& train, int threads_)  // frozen: the bins of a finished training binner
-      : m(train.m), max_bin(train.max_bin), threads(std::max(1, threads_)), frozen(true),
-        feats(train.feats), settled(train.m, 1) {}
+      : m(train.m),
+        max_bin(train.max_bin),
+        threads(std::max(1, threads_)),
+        frozen(true),
+        feats(train.feats),
+        settled(train.m, 1) {}
 
   int bin_of_value(int64_t c, float v) const {
     const Feat& f = feats[c];
@@ -660,15 +677,30 @@ struct Binner {
     return k == f.zero_bin ? 255 : k;
   }
 
-  // Appends entries (global rows ascending) of the columns in `cols` as one block.
-  template <class Count, class Emit>
-  void make_block(const std::vector<int32_t>& cols, Count&& count, Emit&& emit) {
+  // Gap from the previous row of a column (the row itself for its first entry).
+  static uint32_t row_gap(int64_t* prev, int64_t r) {
+    const int64_t g = *prev < 0 ? r : r - *prev;
+    *prev = r;
+    return static_cast<uint32_t>(g);
+  }
+
+  // Appends the entries of the columns in `cols` as one block. entries(c, f) calls f(row, value)
+  // for each of column c's entries, global rows ascending; it is called twice (sizes, then
+  // contents).
+  template <class Entries>
+  void make_block(const std::vector<int32_t>& cols, Entries&& entries) {
     Block b;
     b.cols = cols;
     const int64_t L = static_cast<int64_t>(cols.size());
-    std::vector<int64_t> ce(L), cbz(L);
+    std::vector<int64_t> ce(L, 0), cbz(L, 0);
 #pragma omp parallel for schedule(dynamic, 256)
-    for (int64_t i = 0; i < L; ++i) count(cols[i], &ce[i], &cbz[i]);
+    for (int64_t i = 0; i < L; ++i) {
+      int64_t prev = -1;
+      entries(cols[i], [&](int64_t r, float) {
+        cbz[i] += varint_len(row_gap(&prev, r));
+        ++ce[i];
+      });
+    }
     b.eoff.assign(L + 1, 0);
     b.boff.assign(L + 1, 0);
     for (int64_t i = 0; i < L; ++i) {
@@ -680,9 +712,24 @@ struct Binner {
     b.bytes.resize(b.boff[L]);
     b.bins.resize(b.eoff[L]);
 #pragma omp parallel for schedule(dynamic, 256)
-    for (int64_t i = 0; i < L; ++i)
-      emit(cols[i], b.bytes.data() + b.boff[i], b.bins.data() + b.eoff[i], &b.first[i], &b.last[i]);
+    for (int64_t i = 0; i < L; ++i) {
+      const int64_t c = cols[i];
+      uint8_t* pb = b.bytes.data() + b.boff[i];
+      uint8_t* bins = b.bins.data() + b.eoff[i];
+      int64_t prev = -1;
+      entries(c, [&](int64_t r, float v) {
+        if (prev < 0) b.first[i] = static_cast<uint32_t>(r);
+        pb = write_varint(pb, row_gap(&prev, r));
+        *bins++ = static_cast<uint8_t>(bin_of_value(c, v));
+      });
+      b.last[i] = static_cast<uint32_t>(prev < 0 ? 0 : prev);
+    }
     blocks.push_back(std::move(b));
+  }
+
+  void free_buffer(int64_t c) {
+    std::vector<uint32_t>().swap(buf_row[c]);
+    std::vector<float>().swap(buf_val[c]);
   }
 
   void add(int64_t rows, const int64_t* ptr, const int32_t* idx, const float* val) {
@@ -714,45 +761,18 @@ struct Binner {
     std::vector<int32_t> cols;
     for (int64_t c = 0; c < m; ++c)
       if (now[c] || (settled[c] && ptr[c + 1] > ptr[c])) cols.push_back(static_cast<int32_t>(c));
-    auto keep = [&](int64_t c, float v) {  // entry kept: non-zero value (frozen: non-zero bin)
-      return v != 0.0f && (!frozen || bin_of_value(c, v) != 255);
-    };
-    make_block(
-        cols,
-        [&](int64_t c, int64_t* ne, int64_t* nb) {
-          int64_t e = 0, by = 0, prev = -1;
-          auto one = [&](int64_t r) {
-            by += varint_len(static_cast<uint32_t>(prev < 0 ? r : r - prev));
-            prev = r;
-            ++e;
-          };
-          if (now[c]) {
-            for (uint32_t r : buf_row[c]) one(r);
-          } else {
-            for (int64_t j = ptr[c]; j < ptr[c + 1]; ++j)
-              if (keep(c, val[j])) one(base + idx[j]);
-          }
-          *ne = e;
-          *nb = by;
-        },
-        [&](int64_t c, uint8_t* pb, uint8_t* bins, uint32_t* first, uint32_t* last) {
-          int64_t prev = -1, e = 0;
-          auto one = [&](int64_t r, float v) {
-            pb = write_varint(pb, static_cast<uint32_t>(prev < 0 ? r : r - prev));
-            if (prev < 0) *first = static_cast<uint32_t>(r);
-            prev = r;
-            bins[e++] = static_cast<uint8_t>(bin_of_value(c, v));
-          };
-          if (now[c]) {
-            for (size_t q = 0; q < buf_row[c].size(); ++q) one(buf_row[c][q], buf_val[c][q]);
-            std::vector<uint32_t>().swap(buf_row[c]);
-            std::vector<float>().swap(buf_val[c]);
-          } else {
-            for (int64_t j = ptr[c]; j < ptr[c + 1]; ++j)
-              if (keep(c, val[j])) one(base + idx[j], val[j]);
-          }
-          *last = static_cast<uint32_t>(prev < 0 ? 0 : prev);
-        });
+    // 2. One block: the buffered entries of the columns settled now, the shard's entries of the
+    // columns settled before (frozen: only the entries outside the zero bin).
+    make_block(cols, [&](int64_t c, auto&& f) {
+      if (now[c]) {
+        for (size_t q = 0; q < buf_row[c].size(); ++q) f(buf_row[c][q], buf_val[c][q]);
+        return;
+      }
+      for (int64_t j = ptr[c]; j < ptr[c + 1]; ++j)
+        if (val[j] != 0.0f && (!frozen || bin_of_value(c, val[j]) != 255)) f(base + idx[j], val[j]);
+    });
+    for (int32_t c : cols)
+      if (now[c]) free_buffer(c);
     n += rows;
     nnz_in += ptr[m];
     t_add += secs(t0);
@@ -768,9 +788,7 @@ struct Binner {
       for (int64_t c = 0; c < m; ++c) {
         if (settled[c]) continue;
         if (buf_val[c].empty()) {
-          feats[c].nbin = 1;
-          feats[c].zero_bin = 0;
-          feats[c].ub = {std::numeric_limits<float>::infinity()};
+          set_unusable(&feats[c]);
         } else {
           cols.push_back(static_cast<int32_t>(c));
         }
@@ -780,30 +798,9 @@ struct Binner {
         std::vector<float> v(buf_val[cols[i]]);
         make_bins(v, max_bin, &feats[cols[i]]);
       }
-      make_block(
-          cols,
-          [&](int64_t c, int64_t* ne, int64_t* nb) {
-            int64_t by = 0, prev = -1;
-            for (uint32_t r : buf_row[c]) {
-              by += varint_len(static_cast<uint32_t>(prev < 0 ? r : r - prev));
-              prev = r;
-            }
-            *ne = static_cast<int64_t>(buf_row[c].size());
-            *nb = by;
-          },
-          [&](int64_t c, uint8_t* pb, uint8_t* bins, uint32_t* first, uint32_t* last) {
-            int64_t prev = -1;
-            for (size_t q = 0; q < buf_row[c].size(); ++q) {
-              const int64_t r = buf_row[c][q];
-              pb = write_varint(pb, static_cast<uint32_t>(prev < 0 ? r : r - prev));
-              if (prev < 0) *first = static_cast<uint32_t>(r);
-              prev = r;
-              bins[q] = static_cast<uint8_t>(bin_of_value(c, buf_val[c][q]));
-            }
-            *last = static_cast<uint32_t>(prev);
-            std::vector<uint32_t>().swap(buf_row[c]);
-            std::vector<float>().swap(buf_val[c]);
-          });
+      make_block(cols, [&](int64_t c, auto&& f) {
+        for (size_t q = 0; q < buf_row[c].size(); ++q) f(buf_row[c][q], buf_val[c][q]);
+      });
       for (int64_t c = 0; c < m; ++c) settled[c] = 1;
     }
     std::vector<std::vector<uint32_t>>().swap(buf_row);
@@ -822,8 +819,9 @@ struct Binner {
         const int64_t ne = b.eoff[i + 1] - b.eoff[i];
         if (ne == 0) continue;
         cnt[c] += ne;
-        cbytes[c] += b.boff[i + 1] - b.boff[i] - varint_len(b.first[i]) +
-                     varint_len(static_cast<uint32_t>(last[c] < 0 ? b.first[i] : b.first[i] - last[c]));
+        cbytes[c] +=
+            b.boff[i + 1] - b.boff[i] - varint_len(b.first[i]) +
+            varint_len(static_cast<uint32_t>(last[c] < 0 ? b.first[i] : b.first[i] - last[c]));
         last[c] = b.last[i];
       }
     }
@@ -834,8 +832,9 @@ struct Binner {
       cbyte[c + 1] = cbyte[c] + cbytes[c];
     }
     st.bin.resize(st.ptr[m]);
-    st.bytes.resize(cbyte[m] + 8);  // + slack: the skip loop never reads past, but keep a margin
-    std::vector<int64_t> ecur(st.ptr.begin(), st.ptr.end() - 1), bcur(cbyte.begin(), cbyte.end() - 1);
+    st.bytes.resize(cbyte[m]);
+    std::vector<int64_t> ecur(st.ptr.begin(), st.ptr.end() - 1),
+        bcur(cbyte.begin(), cbyte.end() - 1);
     std::fill(last.begin(), last.end(), -1);
     for (Block& b : blocks) {
       const int64_t L = static_cast<int64_t>(b.cols.size());
@@ -849,7 +848,8 @@ struct Binner {
         const uint8_t* rest = src;
         read_varint(rest);
         uint8_t* dst = st.bytes.data() + bcur[c];
-        dst = write_varint(dst, static_cast<uint32_t>(last[c] < 0 ? b.first[i] : b.first[i] - last[c]));
+        dst = write_varint(dst,
+                           static_cast<uint32_t>(last[c] < 0 ? b.first[i] : b.first[i] - last[c]));
         std::memcpy(dst, rest, src_end - rest);
         dst += src_end - rest;
         bcur[c] = dst - st.bytes.data();
@@ -857,13 +857,7 @@ struct Binner {
         ecur[c] += ne;
         last[c] = b.last[i];
       }
-      std::vector<uint8_t>().swap(b.bins);
-      std::vector<uint8_t>().swap(b.bytes);
-      std::vector<int32_t>().swap(b.cols);
-      std::vector<int64_t>().swap(b.eoff);
-      std::vector<int64_t>().swap(b.boff);
-      std::vector<uint32_t>().swap(b.first);
-      std::vector<uint32_t>().swap(b.last);
+      b = Block();  // frees the block's buffers
     }
     std::vector<Block>().swap(blocks);
     st.build_index(cbyte);
@@ -880,7 +874,8 @@ struct Binner {
     cb.bin.assign(st.bin.begin(), st.bin.end());
 #pragma omp parallel for schedule(dynamic, 1024)
     for (int64_t c = 0; c < m; ++c)
-      st.each(st.ptr[c], st.ptr[c + 1], [&](int64_t j, int64_t r) { cb.row[j] = static_cast<int32_t>(r); });
+      st.each(st.ptr[c], st.ptr[c + 1],
+              [&](int64_t j, int64_t r) { cb.row[j] = static_cast<int32_t>(r); });
     cb.dense_of.assign(m, -1);
     cb.max_dense = (int64_t{256} << 20) / std::max<int64_t>(cb.n, 1);
     return cb;
@@ -897,12 +892,27 @@ struct TrainData {
 }  // namespace
 
 namespace {
-thread_local std::string last_error;  // message of the last failed medsboost_train on this thread
+thread_local std::string last_error;  // message of the last failed C call on this thread
+
+// Runs f() for a C entry point: a C++ exception becomes `fail`, with its message in
+// medsboost_last_error, instead of crossing the C ABI.
+template <class R, class F>
+R c_call(R fail, F&& f) {
+  last_error.clear();
+  try {
+    return f();
+  } catch (const std::exception& e) {
+    last_error = e.what();
+  } catch (...) {
+    last_error = "unknown error";
+  }
+  return fail;
+}
 }  // namespace
 
 extern "C" {
 
-// Message of the last medsboost_train that returned null on this thread ("" if none).
+// Message of the last failed medsboost_* call on this thread ("" if none).
 const char* medsboost_last_error() { return last_error.c_str(); }
 
 static void* train_impl(TrainData& D, const float* y, const float* y_tun, const int32_t* slot_of,
@@ -910,13 +920,13 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
 
 }  // extern "C"
 
-// Training data from float CSC (medsboost_train): bins from all non-zero training values; the store keeps
-// the caller's row indices (no copy).
-static TrainData prepare_csc(int64_t n, int64_t m_cols, const int64_t* csc_ptr, const int32_t* csc_idx,
-                             const float* csc_val, int64_t n_tun, const int64_t* tun_ptr,
-                             const int32_t* tun_idx, const float* tun_val, int64_t n_held,
-                             const int64_t* held_ptr, const int32_t* held_idx, const float* held_val,
-                             const double* params, double* info) {
+// Training data from float CSC (medsboost_train): bins from all non-zero training values; the store
+// keeps the caller's row indices (no copy).
+static TrainData prepare_csc(int64_t n, int64_t m_cols, const int64_t* csc_ptr,
+                             const int32_t* csc_idx, const float* csc_val, int64_t n_tun,
+                             const int64_t* tun_ptr, const int32_t* tun_idx, const float* tun_val,
+                             int64_t n_held, const int64_t* held_ptr, const int32_t* held_idx,
+                             const float* held_val, const double* params, double* info) {
   const int threads = static_cast<int>(params[0]);
   const int max_bin = std::min(255, static_cast<int>(params[1]));
   omp_set_num_threads(threads);
@@ -942,9 +952,7 @@ static TrainData prepare_csc(int64_t n, int64_t m_cols, const int64_t* csc_ptr, 
     for (int64_t j = csc_ptr[c]; j < csc_ptr[c + 1]; ++j)
       if (csc_val[j] != 0.0f) v.push_back(csc_val[j]);
     if (v.empty()) {
-      feats[c].nbin = 1;
-      feats[c].zero_bin = 0;
-      feats[c].ub = {std::numeric_limits<float>::infinity()};
+      set_unusable(&feats[c]);
     } else {
       make_bins(v, max_bin, &feats[c]);
     }
@@ -977,17 +985,11 @@ void* medsboost_train(int64_t n, int64_t m_cols, const int64_t* csc_ptr, const i
                       int64_t n_held, const int64_t* held_ptr, const int32_t* held_idx,
                       const float* held_val, const int32_t* slot_of, const double* params,
                       double* out_tun, double* out_held, double* info) {
-  last_error.clear();
-  try {
-    TrainData D = prepare_csc(n, m_cols, csc_ptr, csc_idx, csc_val, n_tun, tun_ptr, tun_idx, tun_val,
-                              n_held, held_ptr, held_idx, held_val, params, info);
+  return c_call<void*>(nullptr, [&] {
+    TrainData D = prepare_csc(n, m_cols, csc_ptr, csc_idx, csc_val, n_tun, tun_ptr, tun_idx,
+                              tun_val, n_held, held_ptr, held_idx, held_val, params, info);
     return train_impl(D, y, y_tun, slot_of, params, out_tun, out_held, info);
-  } catch (const std::exception& e) {
-    last_error = e.what();
-  } catch (...) {
-    last_error = "unknown error";
-  }
-  return nullptr;
+  });
 }
 
 // params: [0] threads, [1] max_bin, [2] num_leaves, [3] min_child_samples, [4] lambda_l2,
@@ -1089,10 +1091,10 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
   std::vector<std::vector<uint8_t>> dense;
   int NC = threads;                // chunks in the current layout (cf.size() - 1)
   std::vector<int> cf(NC + 1, 0);  // chunk c covers local features [cf[c], cf[c+1])
-  // Row chunk offsets: rel[c*n + r] = first entry of row r in chunk c, relative to the row's start sp[r]
-  // (c = NC: the row's length). 16-bit when every row of the layout has fewer than 65536 entries (always
-  // when the layout has fewer than 65536 columns), else 32-bit; offsets are never absolute, so a layout's
-  // size is not limited.
+  // Row chunk offsets: rel[c*n + r] = first entry of row r in chunk c, relative to the row's start
+  // sp[r] (c = NC: the row's length). 16-bit when every row of the layout has fewer than 65536
+  // entries (always when the layout has fewer than 65536 columns), else 32-bit; offsets are never
+  // absolute, so a layout's size is not limited.
   std::vector<uint16_t> rel16;
   std::vector<uint32_t> rel32;
   bool wide = false;
@@ -1192,10 +1194,11 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
       if (cf.back() != L) cf.push_back(L);
     }
     NC = static_cast<int>(cf.size()) - 1;
-    // Per-(chunk, row) entry counts, turned in place into offsets relative to the row's start (table NC: the
-    // row's length), then row starts (sp); entries ascend by local feature within each row. The counters are
-    // the offset table itself: 16-bit when the layout has fewer than 65536 columns (a row has at most one
-    // entry per column, so nothing can overflow), else 32-bit, narrowed to 16-bit when the longest row allows.
+    // Per-(chunk, row) entry counts, turned in place into offsets relative to the row's start
+    // (table NC: the row's length), then row starts (sp); entries ascend by local feature within
+    // each row. The counters are the offset table itself: 16-bit when the layout has fewer than
+    // 65536 columns (a row has at most one entry per column, so nothing can overflow), else 32-bit,
+    // narrowed to 16-bit when the longest row allows.
     const size_t tn = static_cast<size_t>(NC + 1) * n;
     auto count_into = [&](auto* T) {
       using U = std::remove_reference_t<decltype(*T)>;
@@ -1234,7 +1237,8 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
       if (!wide) {
         rel16.resize(tn);
 #pragma omp parallel for schedule(static)
-        for (int64_t k = 0; k < static_cast<int64_t>(tn); ++k) rel16[k] = static_cast<uint16_t>(rel32[k]);
+        for (int64_t k = 0; k < static_cast<int64_t>(tn); ++k)
+          rel16[k] = static_cast<uint16_t>(rel32[k]);
         std::vector<uint32_t>().swap(rel32);
       }
     }
@@ -1252,7 +1256,8 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
         const int la = cf[c], lb = cf[c + 1];
         const int64_t base = off[la];
         std::vector<ColStore::Cursor> cur(lb - la);
-        for (int l = la; l < lb; ++l) cur[l - la] = st.cursor(csc_ptr[used[l]], csc_ptr[used[l] + 1]);
+        for (int l = la; l < lb; ++l)
+          cur[l - la] = st.cursor(csc_ptr[used[l]], csc_ptr[used[l] + 1]);
         constexpr int64_t kRowBlock = 1024;
         for (int64_t r0 = 0; r0 < n; r0 += kRowBlock) {
           const int64_t r1 = std::min(n, r0 + kRowBlock);
@@ -1266,8 +1271,8 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
           }
         }
       }
-      // Each cursor table now holds the next chunk's starts: shift the tables back by one chunk (table NC,
-      // the row lengths, gets table NC - 1, which now holds them too).
+      // Each cursor table now holds the next chunk's starts: shift the tables back by one chunk
+      // (table NC, the row lengths, gets table NC - 1, which now holds them too).
       std::memmove(T + n, T, sizeof(*T) * static_cast<size_t>(NC) * n);
       std::fill(T, T + n, 0);
     };
@@ -1451,8 +1456,8 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
       root.parent_node = -1;
       root.is_left = false;
       // Root histogram by row streaming: chunk c's thread walks the bagged rows in ascending order
-      // and reads each row's slice of chunk c (slices(c)), so reads are sequential and per-bin sums keep
-      // the row order.
+      // and reads each row's slice of chunk c (slices(c)), so reads are sequential and per-bin sums
+      // keep the row order.
       std::vector<Split> cb(NC);
       std::vector<std::vector<int>> cact(NC);
       const int64_t* ord0 = order.data();
@@ -1550,7 +1555,8 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
           const uint8_t fl = flag[order[P.begin + k]];
           dir[k] = (fl == 0 ? zero_left : fl == 1) ? 1 : 0;
         }
-        st.each_par(csc_ptr[gf], csc_ptr[gf + 1], col_par, [&](int64_t, int64_t r) { flag[r] = 0; });
+        st.each_par(csc_ptr[gf], csc_ptr[gf + 1], col_par,
+                    [&](int64_t, int64_t r) { flag[r] = 0; });
       } else {
         const RowSlices rsl = slices(lc);
 #pragma omp parallel for schedule(static) if (par_search)
@@ -1817,61 +1823,41 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
 }
 
 // Streaming binned input: the float matrix never exists whole. medsboost_binner_new, then
-// medsboost_binner_add for each row shard (CSC with m_cols columns, int64 column pointers, int32 rows
-// local to the shard, float values), in row order, then medsboost_binner_finish. A column's bins come
-// from its first sample_k non-zero values (all of them when it has fewer). Evaluation (tuning) rows go
-// through medsboost_binner_new_frozen(<finished training binner>), which reuses its bins. Errors: -1 or
-// null, message in medsboost_last_error.
+// medsboost_binner_add for each row shard (CSC with m_cols columns, int64 column pointers, int32
+// rows local to the shard, float values), in row order, then medsboost_binner_finish. A column's
+// bins come from its first sample_k non-zero values (all of them when it has fewer). Evaluation
+// (tuning) rows go through medsboost_binner_new_frozen(<finished training binner>), which reuses
+// its bins. Errors: -1 or null, message in medsboost_last_error.
 void* medsboost_binner_new(int64_t m_cols, int max_bin, int64_t sample_k, int threads) {
-  last_error.clear();
-  try {
-    return new Binner(m_cols, max_bin, sample_k, threads);
-  } catch (const std::exception& e) {
-    last_error = e.what();
-  }
-  return nullptr;
+  return c_call<void*>(nullptr, [&] { return new Binner(m_cols, max_bin, sample_k, threads); });
 }
 
 void* medsboost_binner_new_frozen(const void* train, int threads) {
-  last_error.clear();
-  const Binner& t = *static_cast<const Binner*>(train);
-  if (!t.done || t.frozen) {
-    last_error = "medsboost_binner_new_frozen needs a finished training binner";
-    return nullptr;
-  }
-  try {
+  return c_call<void*>(nullptr, [&] {
+    const Binner& t = *static_cast<const Binner*>(train);
+    if (!t.done || t.frozen)
+      throw std::invalid_argument("medsboost_binner_new_frozen needs a finished training binner");
     return new Binner(t, threads);
-  } catch (const std::exception& e) {
-    last_error = e.what();
-  }
-  return nullptr;
+  });
 }
 
 int medsboost_binner_add(void* b, int64_t rows, const int64_t* ptr, const int32_t* idx,
                          const float* val) {
-  last_error.clear();
-  try {
+  return c_call(-1, [&] {
     static_cast<Binner*>(b)->add(rows, ptr, idx, val);
     return 0;
-  } catch (const std::exception& e) {
-    last_error = e.what();
-  }
-  return -1;
+  });
 }
 
 int medsboost_binner_finish(void* b) {
-  last_error.clear();
-  try {
+  return c_call(-1, [&] {
     static_cast<Binner*>(b)->finish();
     return 0;
-  } catch (const std::exception& e) {
-    last_error = e.what();
-  }
-  return -1;
+  });
 }
 
-// out: [0] rows, [1] stored entries, [2] store bytes, [3] add seconds, [4] finish seconds, [5] input
-// non-zeros, [6] columns whose bins came from a sample (more than sample_k values)
+// out: [0] rows, [1] stored entries, [2] store bytes, [3] add seconds, [4] finish seconds, [5]
+// input non-zeros, [6] columns whose bins came from a sample (more than sample_k values)
 int medsboost_binner_stats(const void* b, double* out) {
   const Binner& t = *static_cast<const Binner*>(b);
   out[0] = static_cast<double>(t.n);
@@ -1887,18 +1873,14 @@ int medsboost_binner_stats(const void* b, double* out) {
   return 0;
 }
 
-// Makes the columns of a finished training binner with fewer than min_nnz stored entries unusable (never
-// split on; their entries stay stored). Returns the number of columns still usable.
+// Makes the columns of a finished training binner with fewer than min_nnz stored entries unusable
+// (never split on; their entries stay stored). Returns the number of columns still usable.
 int64_t medsboost_binner_drop_rare(void* b, int64_t min_nnz) {
   Binner& t = *static_cast<Binner*>(b);
   if (!t.done || t.frozen) return -1;
   int64_t usable = 0;
   for (int64_t c = 0; c < t.m; ++c) {
-    if (t.st.ptr[c + 1] - t.st.ptr[c] < min_nnz) {
-      t.feats[c].nbin = 1;
-      t.feats[c].zero_bin = 0;
-      t.feats[c].ub = {std::numeric_limits<float>::infinity()};
-    }
+    if (t.st.ptr[c + 1] - t.st.ptr[c] < min_nnz) set_unusable(&t.feats[c]);
     usable += t.feats[c].nbin >= 2;
   }
   return usable;
@@ -1906,14 +1888,13 @@ int64_t medsboost_binner_drop_rare(void* b, int64_t min_nnz) {
 
 void medsboost_binner_free(void* b) { delete static_cast<Binner*>(b); }
 
-// Trains from finished binners (train, and a frozen one for the tuning rows). Takes over their data:
-// both binners are left empty (free them afterwards). params / outputs as medsboost_train, without
-// held-out rows.
+// Trains from finished binners (train, and a frozen one for the tuning rows). Takes over their
+// data: both binners are left empty (free them afterwards). params / outputs as medsboost_train,
+// without held-out rows.
 void* medsboost_train_binned(void* train, const float* y, void* tuning, const float* y_tun,
                              const int32_t* slot_of, const double* params, double* out_tun,
                              double* info) {
-  last_error.clear();
-  try {
+  return c_call<void*>(nullptr, [&] {
     Binner& tr = *static_cast<Binner*>(train);
     Binner& tu = *static_cast<Binner*>(tuning);
     if (!tr.done || tr.frozen || !tu.done || !tu.frozen || tu.m != tr.m)
@@ -1926,27 +1907,21 @@ void* medsboost_train_binned(void* train, const float* y, void* tuning, const fl
     D.m = tr.m;
     D.feats = tr.feats;
     D.tu = tu.to_colbins();
-    tu.st = ColStore();
+    tu.st = ColStore();  // free the tuning store
     D.ho.n = 0;
     D.ho.ptr.assign(tr.m + 1, 0);
     D.ho.dense_of.assign(tr.m, -1);
     D.ho.max_dense = 0;
-    D.st = std::move(tr.st);
-    tr.st = ColStore();
+    D.st = std::exchange(tr.st, ColStore());
     int64_t kept = 0;
 #pragma omp parallel for reduction(+ : kept)
     for (int64_t j = 0; j < static_cast<int64_t>(D.st.bin.size()); ++j) kept += D.st.bin[j] != 255;
     D.kept = kept;
     info[2] = tr.t_add + tr.t_finish;
     info[3] = tu.t_add + tu.t_finish + secs(t0);
-    double dummy_held = 0;
-    return train_impl(D, y, y_tun, slot_of, params, out_tun, &dummy_held, info);
-  } catch (const std::exception& e) {
-    last_error = e.what();
-  } catch (...) {
-    last_error = "unknown error";
-  }
-  return nullptr;
+    double no_held = 0;
+    return train_impl(D, y, y_tun, slot_of, params, out_tun, &no_held, info);
+  });
 }
 
 // Benchmark entry point: train, write tuning / held-out raw scores, free the model.
