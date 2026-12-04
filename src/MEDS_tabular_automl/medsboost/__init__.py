@@ -492,8 +492,10 @@ PROFILES = ("auto", "standard", "low_prevalence")
 # wrong gains. On synthetic MEDS-like data (dense few-valued columns, 30% prevalence, 500k held-out rows)
 # float and double matched at 250k and 1M training rows; at 3M float stopped improving (log-loss 0.4708 vs
 # 0.4698 for double) and at 6M it broke down (AUROC 0.806 vs 0.813, log-loss 0.533 vs 0.469, 75 trees vs
-# 472). "auto" uses double from DOUBLE_PRECISION_MIN_ROWS training rows: 8 more bytes per training row and
-# histogram buffers twice the size (+50 MB peak at 6M rows there).
+# 472). Below that, double gains nothing and costs memory: histogram buffers twice the size (they grow with
+# columns x leaves, not rows) plus 8 bytes per training row. On two MIMIC-IV tasks (455k columns, 3 seeds)
+# double peaked 0.64 GB higher (2.3 -> 2.9 GB, 2.8 -> 3.4 GB) and was 15-18% slower per tree (1-4% end to
+# end), with the same held-out AUROC. "auto" uses double from DOUBLE_PRECISION_MIN_ROWS training rows.
 PRECISIONS = ("auto", "float", "double")
 DOUBLE_PRECISION_MIN_ROWS = 1_000_000
 
