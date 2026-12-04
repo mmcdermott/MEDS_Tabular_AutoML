@@ -1290,12 +1290,15 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
     const size_t tn = static_cast<size_t>(NC + 1) * n;
     auto count_into = [&](auto* T) {
       using U = std::remove_reference_t<decltype(*T)>;
+      // A local copy: clang does not capture an enclosing function's local used only in a lambda
+      // nested in this generic lambda's OpenMP region.
+      const uint8_t* bins = col_bins;
 #pragma omp parallel for schedule(dynamic, 1)
       for (int c = 0; c < NC; ++c) {
         U* ct = T + static_cast<size_t>(c) * n;
         for (int l = cf[c]; l < cf[c + 1]; ++l)
           st.each(csc_ptr[used[l]], csc_ptr[used[l] + 1], [&](int64_t j, int64_t r) {
-            if (col_bins[j] != 255) ++ct[r];
+            if (bins[j] != 255) ++ct[r];
           });
       }
 #pragma omp parallel for schedule(static)
