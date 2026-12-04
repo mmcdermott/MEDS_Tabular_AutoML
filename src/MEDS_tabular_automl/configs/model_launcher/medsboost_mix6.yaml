@@ -22,3 +22,5 @@ model_launcher:
       - {}
     stop_fraction: 0.11
     pool_tuning: true
+  # Ensembles train from in-memory matrices.
+  stream_binned: false

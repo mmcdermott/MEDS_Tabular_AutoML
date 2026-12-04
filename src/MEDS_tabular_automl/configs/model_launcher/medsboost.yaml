@@ -9,6 +9,15 @@ model_launcher:
   # Drop the columns with fewer than this many nonzero training rows before training (0 or 1 keeps them all).
   min_column_nnz: 0
 
+  # On by default: read the train and tuning splits shard by shard straight into medsboost's binned store (1-byte bins and
+  # delta-coded rows, ~2 bytes per non-zero) instead of loading float matrices: on a MIMIC-IV task with 109k
+  # training rows the run's peak memory fell from 13.0 to 2.9 GB, and it grows ~14 KB per training row (vs ~42 KB
+  # plus a ~4x loading spike), past 2^31 non-zeros (tested to 765k rows, 2.3e9 non-zeros). Held-out scores are read
+  # back one shard at a time. A column's bins come from its first `bin_sample_k` non-zero values (all of them when it
+  # has fewer: then the model equals the in-memory one). Ensembles load in memory.
+  stream_binned: true
+  bin_sample_k: 4096
+
   # Bagged boosting (MEDS_tabular_automl.medsboost.ensemble): average `members` medsboost models, each early-
   # stopping on its own `stop_fraction` of the training subjects (stratified by outcome) instead of the tuning
   # split. members: 1 trains the single model as before. model_launcher=medsboost_mix6 is the validated preset.
@@ -29,7 +38,7 @@ model_launcher:
     threads: 0
     # Hyperparameters left null follow `profile`: "auto" uses the standard values (max_bin 15, num_leaves 127,
     # min_child_samples 50, lambda_l2 1, learning_rate 0.05, GOSS 0.3/0.2, max_rounds 1000, min_sum_hessian 0.001,
-    # layouts 14), or, when the training prevalence is at most 3%, the low-prevalence ones (max_bin 63,
+    # layouts 7), or, when the training prevalence is at most 3%, the low-prevalence ones (max_bin 63,
     # num_leaves 41, min_child_samples 95, lambda_l2 0.0211, learning_rate 0.0202, GOSS 0.186/0.105,
     # max_rounds 2000, min_sum_hessian 0.00182, layouts 28); "standard" and "low_prevalence" force one. A value set here (or swept)
     # always wins. See MEDS_tabular_automl.medsboost for the evidence.
