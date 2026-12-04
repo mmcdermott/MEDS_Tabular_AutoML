@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.7.0
+
+`medsboost` now trains in a fraction of the memory and scales to millions of rows. The launcher reads the train
+and tuning splits shard by shard and bins them as they arrive into a compact store (about 2 bytes per non-zero
+instead of the 8-byte float matrix plus a loading spike), so the float matrices never exist whole. On MIMIC-IV
+(455k columns) the whole `meds-tab-model` run peaks at 2.9 GB instead of 13.0 GB for the default launcher, and at
+3.0-3.6 GB instead of 11.4-14.5 GB for `medsboost_mix6`, with training as fast or faster. The size limits are gone
+(2^31 non-zeros from scipy, about 9.4M rows from 32-bit offsets), and `threads=0` follows the CPUs a cluster job
+or container was given.
+
+**Models differ from 0.6.0.** Columns with more than 4096 non-zero training values get their bins from their first
+4096 values, and the standard profile (training prevalence above 3%) uses 7 layouts instead of 14. Accuracy is
+unchanged within seed-to-seed spread (below). To train 0.6.0's models, set `model_launcher.stream_binned=false`,
+plus `model_launcher.model.layouts=14` above 3% prevalence. Tabularized data and the other launchers are
+unchanged.
+
+### Added
+
+- **Streaming binned input for `medsboost`** (#222): `model_launcher.stream_binned` (on by default) and
+    `model_launcher.bin_sample_k` (4096). New `BinnedMatrix` (rows added shard by shard; `frozen()` for
+    evaluation rows; `drop_rare` for `min_column_nnz`) and `MedsBoost.fit_binned`; C ABI `medsboost_binner_*`,
+    `medsboost_train_binned`. Training stores row indices as per-column delta varints with a skip index, and
+    1-byte bins. Tuning scores come from training; held-out rows are read and scored one shard at a time.
+    - Evidence (MIMIC-IV, 3 seeds, against 0.6.0's default): AUROC -0.0004 (LAB_RESULT_50902) / +0.0012
+        (PROCEDURE_START_224275), AUPRC -0.0002 / +0.0009; boosting time unchanged. With all values sampled
+        (columns with at most `bin_sample_k` values) the model equals `MedsBoost.fit`'s bit for bit.
+- **Streaming for ensembles and `medsboost_mix6`** (#223): the members share one streamed store (train, plus
+    tuning with `pool_tuning`); each trains on a temporary compact copy of its rows. New
+    `MedsBoost.fit_binned_rows`, `MedsBoostEnsemble.fit_binned` and `binning_params`; C ABI
+    `medsboost_train_rows`. Bins and the profile come from all the pooled rows rather than each member's.
+    - Evidence (`medsboost_mix6` end to end, 3 seeds, against in memory): peak 11.35 -> 2.97 GB (PROCEDURE),
+        14.49 -> 3.60 GB (LAB); training 20-32% faster, evaluation slower (held-out shards are read again), total
+        4-16% faster; AUROC +0.0005 / +0.0002, AUPRC -0.0017 / +0.0002.
+
+### Changed
+
+- **`medsboost` standard profile: 7 layouts instead of 14** (#222): about 20% less training memory, same
+    accuracy (above). The low-prevalence profile keeps 28.
+- **Per-row chunk offsets are 16-bit and relative to the row** (#222), 32-bit only for a layout whose longest row
+    has more than 65,535 entries: half the memory per thread, and no limit on entries per layout.
+- **`threads=0` takes the smallest visible CPU limit** (#222): `OMP_NUM_THREADS`, `SLURM_CPUS_PER_TASK` (or
+    `SLURM_CPUS_ON_NODE` / `SLURM_NTASKS_PER_NODE`), CPU affinity, the cgroup CPU quota, the CPU count. It logs the
+    choice, and warns when an explicit count exceeds the available CPUs or when `OMP_NUM_THREADS` alone holds
+    training below them. Before, a Slurm job without core binding or a container with a CPU quota used every CPU of
+    the node.
+
+### Documentation
+
+- The usage guide recommends a single run without tuning: `medsboost` (fast, interpretable) or `medsboost_mix6`
+    (more accurate, about 6x the training time); the sweep is optional (#218).
+- `meds-tab-tabularize` is the default tabularization command in the usage guide; the two separate steps are
+    optional (#219).
+
 ## 0.6.0
 
 One `medsboost` configuration for single runs, no sweep: `model_launcher=medsboost_mix6` averages 6 boosted
