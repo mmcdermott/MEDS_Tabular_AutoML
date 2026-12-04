@@ -63,6 +63,11 @@ unchanged.
     training below them. Before, a Slurm job without core binding or a container with a CPU quota used every CPU of
     the node.
 
+### Fixed
+
+- **macOS wheels build `medsboost`** (#226): clang rejected a lambda capture in the new layout code, so the
+    macOS wheel would have shipped without it; found by the release build before publishing.
+
 ### Documentation
 
 - The usage guide recommends a single run without tuning: `medsboost` (fast, interpretable) or `medsboost_mix6`
