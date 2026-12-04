@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.1
+
+`medsboost` no longer loses accuracy when trained on millions of rows: it switches to double-precision
+histograms from 1M training rows. Runs on fewer rows train the same models as 0.7.0.
 
 ### Changed
 
