@@ -43,6 +43,9 @@ model_launcher:
     # max_rounds 2000, min_sum_hessian 0.00182, layouts 28); "standard" and "low_prevalence" force one. A value set here (or swept)
     # always wins. See MEDS_tabular_automl.medsboost for the evidence.
     profile: auto
+    # Histogram precision: "float", "double", or "auto": double from 1M training rows, where float histograms
+    # lose accuracy (models trained on millions of rows got worse); float below, ~19% faster.
+    precision: auto
     max_bin: null
     num_leaves: null
     min_child_samples: null

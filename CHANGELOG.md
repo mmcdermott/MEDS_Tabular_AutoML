@@ -1,12 +1,30 @@
 # Changelog
 
+## 0.7.1
+
+`medsboost` no longer loses accuracy when trained on millions of rows: it switches to double-precision
+histograms from 1M training rows. Runs on fewer rows train the same models as 0.7.0.
+
+### Changed
+
+- `medsboost` histogram precision is a setting: `model_launcher.model.precision` (`MedsBoost(precision=...)`) is
+    `float`, `double`, or `auto` (the default), which uses double precision from 1M training rows and float below.
+    Both are compiled into the library, replacing the `MEDSBOOST_F64` build flag. Float histograms lose accuracy on
+    millions of rows: on synthetic MEDS-like data with 500k held-out rows, float and double matched at 250k and 1M
+    training rows, but at 6M float reached AUROC 0.806 (log-loss 0.533, 75 trees) against 0.813 (0.469, 472 trees)
+    for double. Below 1M rows float is kept because double gains nothing and costs memory: on two MIMIC-IV tasks
+    (3 seeds) it peaked 0.64 GB higher (histogram buffers twice the size) and boosted 15-18% slower per tree, with
+    the same held-out AUROC. Models trained on fewer than 1M rows are unchanged; `info["precision"]` and the launcher log record the one used.
+
 ## 0.7.0
 
 `medsboost` now trains in a fraction of the memory and scales to millions of rows. The launcher reads the train
 and tuning splits shard by shard and bins them as they arrive into a compact store (about 2 bytes per non-zero
 instead of the 8-byte float matrix plus a loading spike), so the float matrices never exist whole. On MIMIC-IV
 (455k columns) the whole `meds-tab-model` run peaks at 2.9 GB instead of 13.0 GB for the default launcher, and at
-3.0-3.6 GB instead of 11.4-14.5 GB for `medsboost_mix6`, with training as fast or faster. The size limits are gone
+3.0-3.6 GB instead of 11.4-14.5 GB for `medsboost_mix6`. Training is as fast (`medsboost`) or faster
+(`medsboost_mix6`); binning while loading and reading the held-out shards again for scoring add 7-12 s to a single
+`medsboost` run on these tasks (table below). The size limits are gone
 (2^31 non-zeros from scipy, about 9.4M rows from 32-bit offsets), and `threads=0` follows the CPUs a cluster job
 or container was given.
 
@@ -23,16 +41,31 @@ unchanged.
     evaluation rows; `drop_rare` for `min_column_nnz`) and `MedsBoost.fit_binned`; C ABI `medsboost_binner_*`,
     `medsboost_train_binned`. Training stores row indices as per-column delta varints with a skip index, and
     1-byte bins. Tuning scores come from training; held-out rows are read and scored one shard at a time.
-    - Evidence (MIMIC-IV, 3 seeds, against 0.6.0's default): AUROC -0.0004 (LAB_RESULT_50902) / +0.0012
-        (PROCEDURE_START_224275), AUPRC -0.0002 / +0.0009; boosting time unchanged. With all values sampled
-        (columns with at most `bin_sample_k` values) the model equals `MedsBoost.fit`'s bit for bit.
+    - Evidence: `meds-tab-model` end to end on MIMIC-IV, 12 threads, 3 seeds, held-out (times in seconds):
+
+        | Task                   | Launcher         | Mode      | AUROC  | AUPRC  | Peak memory | Load | Train | Eval | Total |
+        | ---------------------- | ---------------- | --------- | ------ | ------ | ----------- | ---- | ----- | ---- | ----- |
+        | PROCEDURE_START_224275 | `medsboost`      | 0.6.0     | 0.8709 | 0.4010 | 10.22 GB    | 22   | 10    | 1    | 32    |
+        |                        |                  | 0.7.0     | 0.8707 | 0.3967 | 2.36 GB     | 27   | 8     | 4    | 39    |
+        |                        | `medsboost_mix6` | in memory | 0.8726 | 0.4032 | 11.35 GB    | 26   | 154   | 4    | 183   |
+        |                        |                  | 0.7.0     | 0.8730 | 0.4015 | 2.97 GB     | 31   | 125   | 20   | 176   |
+        | LAB_RESULT_50902       | `medsboost`      | 0.6.0     | 0.9141 | 0.9643 | 12.96 GB    | 24   | 16    | 2    | 42    |
+        |                        |                  | 0.7.0     | 0.9141 | 0.9643 | 2.84 GB     | 31   | 17    | 6    | 54    |
+        |                        | `medsboost_mix6` | in memory | 0.9142 | 0.9644 | 14.49 GB    | 25   | 153   | 5    | 183   |
+        |                        |                  | 0.7.0     | 0.9144 | 0.9646 | 3.60 GB     | 31   | 100   | 21   | 153   |
+
+        `medsboost_mix6` "in memory" is 0.7.0 with `stream_binned=false` (7 layouts for its default members); its
+        times are means of seeds 2-3 (seed 1 of the streamed runs read a cold disk cache). Eval: held-out and tuning
+        for `medsboost` (0.7.0 takes the tuning scores from training), held-out only for `medsboost_mix6` (scoring
+        the tuning split too reads it again, about +17-19 s in 0.7.0). The PROCEDURE
+        AUPRC change of `medsboost` comes from the 7 layouts (in memory with 7 layouts: 0.3967) and is within the
+        seed-to-seed spread (SD 0.006 for 0.6.0). With all values used for the bins (columns with at most
+        `bin_sample_k` values) the model equals `MedsBoost.fit`'s bit for bit.
 - **Streaming for ensembles and `medsboost_mix6`** (#223): the members share one streamed store (train, plus
     tuning with `pool_tuning`); each trains on a temporary compact copy of its rows. New
     `MedsBoost.fit_binned_rows`, `MedsBoostEnsemble.fit_binned` and `binning_params`; C ABI
     `medsboost_train_rows`. Bins and the profile come from all the pooled rows rather than each member's.
-    - Evidence (`medsboost_mix6` end to end, 3 seeds, against in memory): peak 11.35 -> 2.97 GB (PROCEDURE),
-        14.49 -> 3.60 GB (LAB); training 20-32% faster, evaluation slower (held-out shards are read again), total
-        4-16% faster; AUROC +0.0005 / +0.0002, AUPRC -0.0017 / +0.0002.
+    - Evidence: the table above; peak memory about 4x lower, training 20-32% faster.
 
 ### Changed
 
@@ -45,6 +78,11 @@ unchanged.
     choice, and warns when an explicit count exceeds the available CPUs or when `OMP_NUM_THREADS` alone holds
     training below them. Before, a Slurm job without core binding or a container with a CPU quota used every CPU of
     the node.
+
+### Fixed
+
+- **macOS wheels build `medsboost`** (#226): clang rejected a lambda capture in the new layout code, so the
+    macOS wheel would have shipped without it; found by the release build before publishing.
 
 ### Documentation
 
