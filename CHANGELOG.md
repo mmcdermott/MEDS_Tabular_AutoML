@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `medsboost` histogram precision is a setting: `model_launcher.model.precision` (`MedsBoost(precision=...)`) is
+    `float`, `double`, or `auto` (the default), which uses double precision from 1M training rows and float below.
+    Both are compiled into the library, replacing the `MEDSBOOST_F64` build flag. Float histograms lose accuracy on
+    millions of rows: on synthetic MEDS-like data with 500k held-out rows, float and double matched at 250k and 1M
+    training rows, but at 6M float reached AUROC 0.806 (log-loss 0.533, 75 trees) against 0.813 (0.469, 472 trees)
+    for double. Double costs 8 bytes per training row and twice the histogram buffers (+50 MB peak at 6M rows).
+    Models trained on fewer than 1M rows are unchanged; `info["precision"]` and the launcher log record the one used.
+
 ## 0.7.0
 
 `medsboost` now trains in a fraction of the memory and scales to millions of rows. The launcher reads the train
