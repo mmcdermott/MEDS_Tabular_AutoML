@@ -89,3 +89,57 @@ def test_drop_rare_and_misuse():
     tu2.finish()
     with pytest.raises(ValueError, match="max_bin"):
         MedsBoost(**KW).fit_binned(tr2, y[:500], tu2, y[500:600])
+
+
+def few_values(n=1500, m=60, seed=0):
+    """Data whose columns have a few distinct values: each its own bin, whichever rows the bins come from."""
+    X, y = data(n, m, seed)
+    X.data = np.ceil(X.data / 4)
+    return X, y
+
+
+def test_fit_binned_rows_equals_fit_on_those_rows_and_keeps_the_matrix():
+    X, y = few_values()
+    tr = binned(X, 1200, 500)
+    stop = np.arange(0, 1200, 7)
+    fit = np.setdiff1d(np.arange(1200), stop)
+    m1 = MedsBoost(**KW).fit_binned_rows(tr, y[:1200], fit, stop)
+    m2 = MedsBoost(**KW).fit(X[fit], y[fit], X[stop], y[stop])
+    np.testing.assert_array_equal(m1.predict_raw(X[1200:]), m2.predict_raw(X[1200:]))
+    np.testing.assert_allclose(m1.tuning_raw, m2.predict_raw(X[stop]), rtol=1e-12)
+    m3 = MedsBoost(**KW).fit_binned_rows(tr, y[:1200], fit[::2], stop)
+    assert m3.num_trees > 0 and tr.n_rows == 1200
+
+
+def test_fit_binned_rows_rejects_bad_rows():
+    X, y = few_values()
+    tr = binned(X, 1200, 600)
+    rows = np.arange(1200)
+    for fit, stop in [
+        (rows[:1000], rows[999:]),  # overlap
+        (rows[:1000][::-1], rows[1000:]),  # not ascending
+        (rows[:1000], np.r_[rows[1000:], 1200]),  # out of range
+    ]:
+        with pytest.raises(ValueError, match="must be"):
+            MedsBoost(**KW).fit_binned_rows(tr, y[:1200], fit, stop)
+    assert MedsBoost(**KW).fit_binned_rows(tr, y[:1200], rows[:1000], rows[1000:]).num_trees > 0
+
+
+def test_ensemble_fit_binned_equals_fit_when_bins_agree():
+    from MEDS_tabular_automl.medsboost.ensemble import MedsBoostEnsemble
+
+    X, y = few_values()
+    groups = np.repeat(np.arange(500), 3)[:1200]
+    base = {k: v for k, v in KW.items() if k != "seed"}
+
+    def ensemble():
+        return MedsBoostEnsemble(3, [{"num_leaves": 7, "learning_rate": "auto"}, {}], 0.2, base)
+
+    tr = BinnedMatrix(X.shape[1], **ensemble().binning_params(float(y[:1200].mean())))
+    tr.add(X[:700])
+    tr.add(X[700:1200])
+    tr.finish()
+    e1 = ensemble().fit_binned(tr, y[:1200], groups)
+    e2 = ensemble().fit(X[:1200], y[:1200], groups)
+    assert e1.info == e2.info
+    np.testing.assert_array_equal(e1.predict_proba(X[1200:]), e2.predict_proba(X[1200:]))

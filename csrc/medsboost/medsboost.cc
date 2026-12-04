@@ -23,7 +23,8 @@
 //
 // C ABI (ctypes, MEDS_tabular_automl/medsboost): medsboost_train / medsboost_predict /
 // medsboost_save / medsboost_save_ex / medsboost_load / medsboost_feature_importance /
-// medsboost_free; streaming input: medsboost_binner_* and medsboost_train_binned.
+// medsboost_free; streaming input: medsboost_binner_*, medsboost_train_binned and
+// medsboost_train_rows.
 #include <omp.h>
 
 #include <algorithm>
@@ -888,6 +889,93 @@ struct TrainData {
   ColStore st;
   ColBins tu, ho;
 };
+
+// An evaluation split without rows (training without held-out rows).
+ColBins no_rows(int64_t m) {
+  ColBins cb;
+  cb.ptr.assign(m + 1, 0);
+  cb.dense_of.assign(m, -1);
+  return cb;
+}
+
+// Training data for some rows of a finished training binner, which is left unchanged (ensemble
+// members share it): rows `fit` (ascending) become the training store, renumbered 0..nf - 1, rows
+// `stop` (ascending) the evaluation rows. Costs one re-encoded copy of the fit rows' entries.
+TrainData subset_rows(const Binner& B, const int64_t* fit, int64_t nf, const int64_t* stop,
+                      int64_t ns) {
+  const ColStore& S = B.st;
+  const int64_t m = B.m, n = B.n;
+  std::vector<int32_t> to_fit(n, -1), to_stop(n, -1);  // a row's new index in each part, or -1
+  auto index = [&](const int64_t* rows, int64_t k, std::vector<int32_t>& to, const char* part) {
+    for (int64_t i = 0; i < k; ++i) {
+      if (rows[i] < 0 || rows[i] >= n || (i > 0 && rows[i] <= rows[i - 1]) || to_fit[rows[i]] >= 0)
+        throw std::invalid_argument(std::string("medsboost: the ") + part +
+                                    " rows must be ascending, in range and not fit rows");
+      to[rows[i]] = static_cast<int32_t>(i);
+    }
+  };
+  index(fit, nf, to_fit, "fit");
+  index(stop, ns, to_stop, "stop");
+  TrainData D;
+  D.n = nf;
+  D.m = m;
+  D.feats = B.feats;
+  ColStore& st = D.st;
+  ColBins& tu = D.tu;
+  st.n = nf;
+  st.m = m;
+  tu.n = ns;
+  // 1. Per column: training entries and their bytes; evaluation entries outside the zero bin.
+  std::vector<int64_t> ne(m, 0), nb(m, 0), nt(m, 0);
+#pragma omp parallel for schedule(dynamic, 1024)
+  for (int64_t c = 0; c < m; ++c) {
+    int64_t prev = -1;
+    S.each(S.ptr[c], S.ptr[c + 1], [&](int64_t j, int64_t r) {
+      if (to_fit[r] >= 0) {
+        nb[c] += varint_len(Binner::row_gap(&prev, to_fit[r]));
+        ++ne[c];
+      } else if (to_stop[r] >= 0 && S.bin[j] != 255) {
+        ++nt[c];
+      }
+    });
+  }
+  st.ptr.assign(m + 1, 0);
+  tu.ptr.assign(m + 1, 0);
+  std::vector<int64_t> cbyte(m + 1, 0);
+  for (int64_t c = 0; c < m; ++c) {
+    st.ptr[c + 1] = st.ptr[c] + ne[c];
+    cbyte[c + 1] = cbyte[c] + nb[c];
+    tu.ptr[c + 1] = tu.ptr[c] + nt[c];
+  }
+  st.bin.resize(st.ptr[m]);
+  st.bytes.resize(cbyte[m]);
+  tu.row.resize(tu.ptr[m]);
+  tu.bin.resize(tu.ptr[m]);
+  // 2. Copy the entries.
+  int64_t kept = 0;
+#pragma omp parallel for schedule(dynamic, 1024) reduction(+ : kept)
+  for (int64_t c = 0; c < m; ++c) {
+    uint8_t* pb = st.bytes.data() + cbyte[c];
+    int64_t e = st.ptr[c], t = tu.ptr[c], prev = -1, k = 0;
+    S.each(S.ptr[c], S.ptr[c + 1], [&](int64_t j, int64_t r) {
+      if (to_fit[r] >= 0) {
+        pb = write_varint(pb, Binner::row_gap(&prev, to_fit[r]));
+        st.bin[e++] = S.bin[j];
+        k += S.bin[j] != 255;
+      } else if (to_stop[r] >= 0 && S.bin[j] != 255) {
+        tu.row[t] = to_stop[r];
+        tu.bin[t++] = S.bin[j];
+      }
+    });
+    kept += k;
+  }
+  st.build_index(cbyte);
+  tu.dense_of.assign(m, -1);
+  tu.max_dense = (int64_t{256} << 20) / std::max<int64_t>(ns, 1);
+  D.ho = no_rows(m);
+  D.kept = kept;
+  return D;
+}
 
 }  // namespace
 
@@ -1908,10 +1996,7 @@ void* medsboost_train_binned(void* train, const float* y, void* tuning, const fl
     D.feats = tr.feats;
     D.tu = tu.to_colbins();
     tu.st = ColStore();  // free the tuning store
-    D.ho.n = 0;
-    D.ho.ptr.assign(tr.m + 1, 0);
-    D.ho.dense_of.assign(tr.m, -1);
-    D.ho.max_dense = 0;
+    D.ho = no_rows(tr.m);
     D.st = std::exchange(tr.st, ColStore());
     int64_t kept = 0;
 #pragma omp parallel for reduction(+ : kept)
@@ -1921,6 +2006,28 @@ void* medsboost_train_binned(void* train, const float* y, void* tuning, const fl
     info[3] = tu.t_add + tu.t_finish + secs(t0);
     double no_held = 0;
     return train_impl(D, y, y_tun, slot_of, params, out_tun, &no_held, info);
+  });
+}
+
+// Trains on some rows of a finished training binner, which stays usable (ensemble members share
+// it): fit_rows (ascending) are trained on, stop_rows (ascending, disjoint from them) early-stopped
+// on; y_fit / y_stop are their labels. params / outputs as medsboost_train, without held-out rows
+// (out_stop: raw scores of the stop rows).
+void* medsboost_train_rows(const void* train, const int64_t* fit_rows, int64_t n_fit,
+                           const float* y_fit, const int64_t* stop_rows, int64_t n_stop,
+                           const float* y_stop, const int32_t* slot_of, const double* params,
+                           double* out_stop, double* info) {
+  return c_call<void*>(nullptr, [&] {
+    const Binner& tr = *static_cast<const Binner*>(train);
+    if (!tr.done || tr.frozen)
+      throw std::invalid_argument("medsboost_train_rows needs a finished training binner");
+    auto t0 = Clock::now();
+    omp_set_num_threads(static_cast<int>(params[0]));
+    TrainData D = subset_rows(tr, fit_rows, n_fit, stop_rows, n_stop);
+    info[2] = 0;
+    info[3] = secs(t0);
+    double no_held = 0;
+    return train_impl(D, y_fit, y_stop, slot_of, params, out_stop, &no_held, info);
   });
 }
 

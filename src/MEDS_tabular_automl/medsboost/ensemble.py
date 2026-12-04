@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import MedsBoost
+from . import LOW_PREVALENCE_MAX, BinnedMatrix, MedsBoost
 
 # Strongly regularized members: few, large leaves and strong L2 so that trees cannot isolate a few positives
 # on rare columns; a low learning rate with more patience lets them train for hundreds of trees, not dozens.
@@ -149,6 +149,61 @@ class MedsBoostEnsemble:
 
     def fit(self, X, y, groups=None, slots: np.ndarray | None = None) -> MedsBoostEnsemble:
         """Trains every member on (X, y); `groups` are subject ids (None: every row is its own subject)."""
+        return self._fit_members(
+            y,
+            groups,
+            lambda cfg, fit_rows, stop_rows, y: MedsBoost(**cfg).fit(
+                X[fit_rows], y[fit_rows], X[stop_rows], y[stop_rows], slots=slots
+            ),
+        )
+
+    def fit_binned(
+        self, train: BinnedMatrix, y, groups=None, slots: np.ndarray | None = None
+    ) -> MedsBoostEnsemble:
+        """:meth:`fit` from a training :class:`BinnedMatrix` (see :meth:`MedsBoost.fit_binned_rows`): the
+        members share it, so the float matrix is never needed. The bins come from all the rows (from a sample
+        for dense columns) rather than from each member's training rows, and the profile from the prevalence
+        of all the rows, so the members can differ slightly from :meth:`fit`'s. The matrix's ``max_bin`` must
+        be that profile's (:meth:`binning_params`).
+
+        Examples:
+            >>> X = sp.random(900, 30, density=0.3, format="csr", random_state=0, dtype=np.float32)
+            >>> y = (X[:, 0].toarray().ravel() + X[:, 1].toarray().ravel() > 0.6).astype(np.float32)
+            >>> small = {"num_leaves": 7, "min_child_samples": 5, "max_rounds": 30, "early_stopping": 5,
+            ...          "threads": 2}
+            >>> ens = MedsBoostEnsemble(3, [{"learning_rate": 0.1}, {}], 0.2, small)
+            >>> tr = BinnedMatrix(30, **ens.binning_params(float(y.mean())))
+            >>> for a in range(0, 900, 300):
+            ...     tr.add(X[a : a + 300])
+            >>> tr.finish()
+            >>> ens = ens.fit_binned(tr, y, np.repeat(np.arange(300), 3))
+            >>> len(ens.models), ens.info["profiles"]
+            (3, ['standard', 'standard', 'standard'])
+        """
+        y = np.asarray(y, dtype=np.float32)
+        prevalence = float(y.mean()) if len(y) else 0.0
+        profile = "low_prevalence" if prevalence <= LOW_PREVALENCE_MAX else "standard"
+
+        def member(cfg, fit_rows, stop_rows, y):
+            if cfg.get("profile", "auto") == "auto":  # one profile (and max_bin) for the shared bins
+                cfg = {**cfg, "profile": profile}
+            return MedsBoost(**cfg).fit_binned_rows(train, y, fit_rows, stop_rows, slots=slots)
+
+        return self._fit_members(y, groups, member)
+
+    def binning_params(self, prevalence: float) -> dict:
+        """``max_bin`` and ``threads`` of the :class:`BinnedMatrix` for :meth:`fit_binned` on rows of this
+        prevalence (the members share one matrix, so they must agree on ``max_bin``)."""
+        params = [
+            MedsBoost(**{k: v for k, v in cfg.items() if v != AUTO}).binning_params(prevalence)
+            for cfg in self.member_configs
+        ]
+        if len({p["max_bin"] for p in params}) > 1:
+            raise ValueError("fit_binned needs members with the same max_bin")
+        return params[0]
+
+    def _fit_members(self, y, groups, train_member) -> MedsBoostEnsemble:
+        """Trains every member: train_member(params, fit_rows, stop_rows, y) returns the fitted model."""
         y = np.asarray(y, dtype=np.float32)
         groups = np.arange(len(y)) if groups is None else np.asarray(groups)
         if len(groups) != len(y):
@@ -167,10 +222,7 @@ class MedsBoostEnsemble:
             if run_cfg.get("learning_rate") == AUTO:
                 run_cfg["learning_rate"] = adaptive_learning_rate(n_positives)
             learning_rates.append(run_cfg.get("learning_rate"))
-            model = MedsBoost(**run_cfg).fit(
-                X[fit_rows], y[fit_rows], X[stop_rows], y[stop_rows], slots=slots
-            )
-            self.models.append(model)
+            self.models.append(train_member(run_cfg, fit_rows, stop_rows, y))
         self.info = {
             "members": self.members,
             "rows": len(y),

@@ -135,49 +135,63 @@ class MedsBoostModel(GradientBoostedTreesModel):
         logger.info(f"medsboost: loaded train/tuning/held_out in {time.perf_counter() - start:.1f}s")
 
     def _stream_binned(self) -> bool:
-        """Whether to bin the data shard by shard (``stream_binned``; single models only)."""
-        if not self.cfg.get("stream_binned", False):
-            return False
-        if self._ensemble_members() > 1:
-            logger.warning("medsboost: stream_binned does not support ensembles; loading the data in memory.")
-            return False
-        return True
+        """Whether to bin the data shard by shard (``stream_binned``)."""
+        return bool(self.cfg.get("stream_binned", False))
 
     def _model_params(self) -> dict:
         return dict(self.cfg.model) if self.cfg.get("model") is not None else {}
 
     def _build_binned(self):
-        """Bins the train and tuning splits shard by shard into medsboost's compact store: the float matrices
-        never exist whole (held-out and tuning predictions read their shards again, one at a time)."""
+        """Bins the training rows shard by shard into medsboost's compact store: the float matrices never
+        exist whole (predictions read their split's shards again, one at a time).
+
+        A single model gets the train split and the tuning split (binned with the training bins). An ensemble
+        gets one matrix that its members share: the train split, followed by the tuning split with
+        ``ensemble.pool_tuning``, with the subject id of each row.
+        """
+        ensemble = self._ensemble_members() > 1
+        splits = [self.itrain]
+        if ensemble and self.cfg.ensemble.get("pool_tuning", False):
+            splits.append(self.ituning)
         # The bins depend on the profile, so on the training prevalence: read the labels first.
-        labels = self.itrain._load_labels()
-        y_all = np.concatenate([np.asarray(labels[s]) for s in self.itrain._data_shards])
+        y_all = []
+        for it in splits:
+            labels = it._load_labels()
+            y_all += [np.asarray(labels[s]) for s in it._data_shards]
+        y_all = np.concatenate(y_all)
         prevalence = float(y_all.mean()) if len(y_all) else 0.0
-        bp = MedsBoost(**self._model_params()).binning_params(prevalence)
+        params = self._model_params()
+        model = self._ensemble(params) if ensemble else MedsBoost(**params)
+        bp = model.binning_params(prevalence)
         sample_k = int(self.cfg.get("bin_sample_k") or 4096)
         self.slots = column_slots(self.itrain)
         train = BinnedMatrix(len(self.slots), max_bin=bp["max_bin"], sample_k=sample_k, threads=bp["threads"])
-        y_train = self._add_shards(self.itrain, train)
+        y_train = np.concatenate([self._add_shards(it, train) for it in splits])
+        train.finish()
         min_nnz = int(self.cfg.get("min_column_nnz") or 0)
         if min_nnz > 1:
             usable = train.drop_rare(min_nnz)
             logger.info(f"medsboost: {usable} usable columns of {len(self.slots)} (min_column_nnz={min_nnz})")
+        logger.info(f"medsboost: binned store {train.stats}")
+        self.groups = None
+        if ensemble:
+            groups = np.concatenate([self._subject_ids(it) for it in splits])
+            self.binned = (train, y_train, groups)
+            return
         tuning = BinnedMatrix.frozen(train)
         y_tuning = self._add_shards(self.ituning, tuning)
-        logger.info(f"medsboost: binned store {train.stats}")
+        tuning.finish()
         self.binned = (train, y_train, tuning, y_tuning)
-        self.groups = None
 
     @staticmethod
     def _add_shards(it: TabularDataset, matrix: BinnedMatrix) -> np.ndarray:
-        """Adds a split's shards to a BinnedMatrix one at a time, then finishes it; returns the labels."""
+        """Adds a split's shards to a BinnedMatrix one at a time; returns their labels."""
         ys = []
         for i in range(len(it._data_shards)):
             X, y = it.get_data_shards(i)
             matrix.add(X)
             ys.append(np.asarray(y, dtype=np.float32))
             del X
-        matrix.finish()
         return np.concatenate(ys)
 
     def _predict_shards(self, it: TabularDataset) -> tuple[np.ndarray, np.ndarray]:
@@ -278,6 +292,15 @@ class MedsBoostModel(GradientBoostedTreesModel):
         """
         params = self._model_params()
         start = time.perf_counter()
+        members = self._ensemble_members()
+        if getattr(self, "binned", None) is not None and members > 1:
+            train, y, groups = self.binned
+            self._warn_pool_tuning()
+            self.model = self._ensemble(params).fit_binned(train, y, groups, slots=self.slots)
+            train.free()
+            self.binned = None
+            self._log_ensemble(start)
+            return
         if getattr(self, "binned", None) is not None:
             train, y_train, tuning, y_tuning = self.binned
             self.model = MedsBoost(**params).fit_binned(train, y_train, tuning, y_tuning, slots=self.slots)
@@ -290,7 +313,6 @@ class MedsBoostModel(GradientBoostedTreesModel):
                 f"{self.model.info['trees_trained']} after {time.perf_counter() - start:.1f}s"
             )
             return
-        members = self._ensemble_members()
         if members <= 1:
             self.model = MedsBoost(**params).fit(*self.dtrain, *self.dtuning, slots=self.slots)
             logger.info(
@@ -299,34 +321,46 @@ class MedsBoostModel(GradientBoostedTreesModel):
             )
             return
 
-        ens = self.cfg.ensemble
         (X_tr, y_tr), (X_tu, y_tu) = self.dtrain, self.dtuning
         g_tr, g_tu = self.groups if self.groups is not None else (None, None)
         if g_tr is None:
             logger.warning("medsboost ensemble: no subject ids; each row is treated as its own subject.")
             g_tr = np.arange(X_tr.shape[0])
             g_tu = np.arange(X_tr.shape[0], X_tr.shape[0] + X_tu.shape[0])
-        if ens.get("pool_tuning", False):
-            logger.warning(
-                "medsboost ensemble: pool_tuning trains on train+tuning, so the reported tuning AUROC is "
-                "in-sample. Use it for single runs, not to compare sweep trials."
-            )
+        if self._warn_pool_tuning():
             X = sp.vstack([X_tr, X_tu]).tocsr()
             y = np.concatenate([np.asarray(y_tr), np.asarray(y_tu)])
             groups = np.concatenate([np.asarray(g_tr), np.asarray(g_tu)])
         else:
             X, y, groups = sp.csr_matrix(X_tr), np.asarray(y_tr), np.asarray(g_tr)
-        member_params = [dict(p) for p in (ens.get("member_params") or [])]
-        self.model = MedsBoostEnsemble(
-            members=members,
-            member_params=member_params,
+        self.model = self._ensemble(params).fit(X, y, groups, slots=self.slots)
+        self._log_ensemble(start)
+
+    def _ensemble(self, params: dict) -> MedsBoostEnsemble:
+        """The configured ensemble (``ensemble``), not yet trained."""
+        ens = self.cfg.ensemble
+        return MedsBoostEnsemble(
+            members=self._ensemble_members(),
+            member_params=[dict(p) for p in (ens.get("member_params") or [])],
             stop_fraction=float(ens.get("stop_fraction", 0.11)),
             base_params=params,
-        ).fit(X, y, groups, slots=self.slots)
+        )
+
+    def _warn_pool_tuning(self) -> bool:
+        """Whether the ensemble trains on train+tuning (``ensemble.pool_tuning``), with a warning if so."""
+        if not self.cfg.ensemble.get("pool_tuning", False):
+            return False
+        logger.warning(
+            "medsboost ensemble: pool_tuning trains on train+tuning, so the reported tuning AUROC is "
+            "in-sample. Use it for single runs, not to compare sweep trials."
+        )
+        return True
+
+    def _log_ensemble(self, start: float) -> None:
+        info = self.model.info
         logger.info(
-            f"medsboost ensemble: {members} members (learning rates "
-            f"{self.model.info['learning_rates']}) kept {self.model.info['trees']} trees "
-            f"(profiles {self.model.info['profiles']}) after {time.perf_counter() - start:.1f}s"
+            f"medsboost ensemble: {info['members']} members (learning rates {info['learning_rates']}) kept "
+            f"{info['trees']} trees (profiles {info['profiles']}) after {time.perf_counter() - start:.1f}s"
         )
 
     def _predict(self, split="held_out") -> tuple[np.ndarray, np.ndarray]:
