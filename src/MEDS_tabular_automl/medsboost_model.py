@@ -310,14 +310,16 @@ class MedsBoostModel(GradientBoostedTreesModel):
             self.binned = None
             logger.info(
                 f"medsboost: kept {self.model.num_trees} trees (best on tuning) of "
-                f"{self.model.info['trees_trained']} after {time.perf_counter() - start:.1f}s"
+                f"{self.model.info['trees_trained']} after {time.perf_counter() - start:.1f}s "
+                f"({self.model.info['precision']} histograms)"
             )
             return
         if members <= 1:
             self.model = MedsBoost(**params).fit(*self.dtrain, *self.dtuning, slots=self.slots)
             logger.info(
                 f"medsboost: kept {self.model.num_trees} trees (best on tuning) of "
-                f"{self.model.info['trees_trained']} after {time.perf_counter() - start:.1f}s"
+                f"{self.model.info['trees_trained']} after {time.perf_counter() - start:.1f}s "
+                f"({self.model.info['precision']} histograms)"
             )
             return
 
@@ -360,7 +362,8 @@ class MedsBoostModel(GradientBoostedTreesModel):
         info = self.model.info
         logger.info(
             f"medsboost ensemble: {info['members']} members (learning rates {info['learning_rates']}) kept "
-            f"{info['trees']} trees (profiles {info['profiles']}) after {time.perf_counter() - start:.1f}s"
+            f"{info['trees']} trees (profiles {info['profiles']}, {info['precisions']} histograms) after "
+            f"{time.perf_counter() - start:.1f}s"
         )
 
     def _predict(self, split="held_out") -> tuple[np.ndarray, np.ndarray]:

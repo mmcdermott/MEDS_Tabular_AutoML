@@ -486,6 +486,19 @@ LOW_PREVALENCE_PROFILE = {
 LOW_PREVALENCE_MAX = 0.03
 PROFILES = ("auto", "standard", "low_prevalence")
 
+# Histogram precision (MedsBoost(precision=...)). Single-precision histograms train ~19% faster with the
+# same held-out AUROC on MIMIC-IV tasks of up to ~500k training rows. But a float bin sum stops absorbing
+# small hessians once it is large, so its error grows with the rows in the bin, and splits get chosen on
+# wrong gains. On synthetic MEDS-like data (dense few-valued columns, 30% prevalence, 500k held-out rows)
+# float and double matched at 250k and 1M training rows; at 3M float stopped improving (log-loss 0.4708 vs
+# 0.4698 for double) and at 6M it broke down (AUROC 0.806 vs 0.813, log-loss 0.533 vs 0.469, 75 trees vs
+# 472). Below that, double gains nothing and costs memory: histogram buffers twice the size (they grow with
+# columns x leaves, not rows) plus 8 bytes per training row. On two MIMIC-IV tasks (455k columns, 3 seeds)
+# double peaked 0.64 GB higher (2.3 -> 2.9 GB, 2.8 -> 3.4 GB) and was 15-18% slower per tree (1-4% end to
+# end), with the same held-out AUROC. "auto" uses double from DOUBLE_PRECISION_MIN_ROWS training rows.
+PRECISIONS = ("auto", "float", "double")
+DOUBLE_PRECISION_MIN_ROWS = 1_000_000
+
 
 def _check_goss(goss_top: float, goss_other: float) -> None:
     if not (0 <= goss_top < 1 and 0 <= goss_other <= 1 - goss_top):
@@ -651,6 +664,9 @@ class MedsBoost:
             works on the reloaded model, and the file has what exact TreeSHAP needs. Off by default: the
             saved file is then the version 1 format that every MEDS-Tab release reads. Does not affect
             training.
+        precision: histogram precision: ``"float"``, ``"double"``, or ``"auto"`` (the default): double
+            from ``DOUBLE_PRECISION_MIN_ROWS`` (1M) training rows, float below. ``info["precision"]``
+            records the one used.
     """
 
     def __init__(
@@ -673,9 +689,12 @@ class MedsBoost:
         goss_top: float | None = None,
         goss_other: float | None = None,
         profile: str = "auto",
+        precision: str = "auto",
     ):
         if profile not in PROFILES:
             raise ValueError(f"profile must be one of {PROFILES}, got {profile!r}")
+        if precision not in PRECISIONS:
+            raise ValueError(f"precision must be one of {PRECISIONS}, got {precision!r}")
         given = {
             "max_bin": max_bin,
             "num_leaves": num_leaves,
@@ -689,6 +708,7 @@ class MedsBoost:
             "goss_other": goss_other,
         }
         self.profile = profile
+        self.precision = precision
         self._explicit = {k: v for k, v in given.items() if v is not None}
         resolved = {**self._profile_values("low_prevalence" if profile == "low_prevalence" else "standard")}
         for name in ("standard", "low_prevalence"):  # every combination a fit may use must be valid
@@ -711,6 +731,7 @@ class MedsBoost:
             "slot_k": slot_k,
             "goss_top": resolved["goss_top"],
             "goss_other": resolved["goss_other"],
+            "precision": precision,  # "float" or "double" once fit resolves "auto"
         }
         self.save_stats = bool(save_stats)  # an output option, not a training parameter
         self._handle = None
@@ -726,19 +747,23 @@ class MedsBoost:
             return "low_prevalence" if prevalence <= LOW_PREVALENCE_MAX else "standard"
         return self.profile
 
-    def _resolve_profile(self, prevalence: float) -> str:
-        """Sets the profile-dependent params for training data of this prevalence; returns the profile
-        used."""
+    def _resolve_profile(self, prevalence: float, n_rows: int) -> str:
+        """Sets the profile-dependent params for training data of this prevalence, and the histogram precision
+        for this many training rows; returns the profile used."""
         name = self._profile_name(prevalence)
         self.params.update(self._profile_values(name))
+        precision = self.precision
+        if precision == "auto":
+            precision = "double" if n_rows >= DOUBLE_PRECISION_MIN_ROWS else "float"
+        self.params["precision"] = precision
         return name
 
-    @staticmethod
-    def _info(info: np.ndarray, profile: str, prevalence: float) -> dict:
+    def _info(self, info: np.ndarray, profile: str, prevalence: float) -> dict:
         """The training call's info array as a dict."""
         return {
             "profile": profile,
             "prevalence": prevalence,
+            "precision": self.params["precision"],
             "best_iteration": int(info[0]),
             "trees_trained": int(info[1]),
             "binning_s": float(info[2]),
@@ -776,6 +801,7 @@ class MedsBoost:
                 p["layouts"],
                 p["goss_top"],  # GOSS top share (0: bagging)
                 p["goss_other"],  # GOSS other share
+                p["precision"] == "double",  # histogram precision (resolved by _resolve_profile)
             ],
             dtype=np.float64,
         )
@@ -795,7 +821,7 @@ class MedsBoost:
         cptr, cidx, cval = X.indptr.astype(np.int64), X.indices.astype(np.int32, copy=False), X.data
         y = np.ascontiguousarray(y_train, dtype=np.float32)
         prevalence = float(y.mean()) if len(y) else 0.0
-        profile = self._resolve_profile(prevalence)
+        profile = self._resolve_profile(prevalence, n)
         tptr, tidx, tval, n_tun = _csr(X_tuning)
         yt = np.ascontiguousarray(y_tuning, dtype=np.float32)
         slots = np.arange(m, dtype=np.int32) if slots is None else np.ascontiguousarray(slots, dtype=np.int32)
@@ -939,7 +965,7 @@ class MedsBoost:
         if len(y_stop) == 0:
             raise ValueError("the early-stopping rows are empty")
         prevalence = float(np.mean(y_fit)) if len(y_fit) else 0.0
-        profile = self._resolve_profile(prevalence)
+        profile = self._resolve_profile(prevalence, len(y_fit))
         if int(self.params["max_bin"]) != train.max_bin:
             raise ValueError(
                 f"the matrix was binned with max_bin={train.max_bin}, the {profile} profile uses "

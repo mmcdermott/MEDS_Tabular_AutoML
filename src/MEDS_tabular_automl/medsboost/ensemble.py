@@ -231,6 +231,7 @@ class MedsBoostEnsemble:
             "learning_rates": learning_rates,
             "trees": [m.num_trees for m in self.models],
             "profiles": [m.info.get("profile") for m in self.models],
+            "precisions": [m.info.get("precision") for m in self.models],
         }
         return self
 

@@ -159,23 +159,20 @@ void make_bins(std::vector<float>& vals, int max_bin, Feat* out) {
   out->ub.back() = std::numeric_limits<float>::infinity();
 }
 
-// Histogram bins and the interleaved (g, h) the histogram passes read are single precision by
-// default: half the memory traffic of double, ~19% faster training with the same held-out AUROC on
-// 10 MIMIC-IV tasks. Define MEDSBOOST_F64 for double precision (24-byte bins). Sums that need it
-// (node totals, leaf values, scores) stay double either way.
-#ifndef MEDSBOOST_F64
-struct HB {  // histogram bin (single precision: 12 bytes)
+// Histogram bins and the interleaved (g, h) the histogram passes read, in single (HB32) or double
+// (HB64) precision, chosen per training call (params[17]); the trainer is compiled for both.
+// Single: half the memory traffic, ~19% faster training with the same held-out AUROC on 10 MIMIC-IV
+// tasks of up to ~500k rows. A float bin sum stops absorbing small hessians once it is large, so
+// with millions of rows in a bin its totals drift and splits are chosen on wrong gains: double
+// avoids that. Sums that need it (node totals, leaf values, scores) stay double either way.
+struct HB32 {  // histogram bin, single precision: 12 bytes
   float g, h;
   int32_t c;
 };
-using GHValue = float;
-#else
-struct HB {  // histogram bin
+struct HB64 {  // histogram bin, double precision: 24 bytes
   double g, h;
   int64_t c;
 };
-using GHValue = double;
-#endif
 
 // Allocator that leaves new elements uninitialized on resize: histogram buffers are recycled across
 // splits and layouts, and every bin is written before it is read.
@@ -197,6 +194,7 @@ struct NoInit : std::allocator<T> {
     ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
   }
 };
+template <class HB>
 using HBVec = std::vector<HB, NoInit<HB>>;
 
 struct Split {
@@ -1003,10 +1001,10 @@ extern "C" {
 // Message of the last failed medsboost_* call on this thread ("" if none).
 const char* medsboost_last_error() { return last_error.c_str(); }
 
+}  // extern "C"
+
 static void* train_impl(TrainData& D, const float* y, const float* y_tun, const int32_t* slot_of,
                         const double* params, double* out_tun, double* out_held, double* info);
-
-}  // extern "C"
 
 // Training data from float CSC (medsboost_train): bins from all non-zero training values; the store
 // keeps the caller's row indices (no copy).
@@ -1080,15 +1078,19 @@ void* medsboost_train(int64_t n, int64_t m_cols, const int64_t* csc_ptr, const i
   });
 }
 
+}  // extern "C"
+
 // params: [0] threads, [1] max_bin, [2] num_leaves, [3] min_child_samples, [4] lambda_l2,
 //         [5] learning_rate, [6] bagging_fraction, [7] max_rounds, [8] early_stopping, [9] seed,
 //         [10] min_sum_hessian, [11] slot_k, [12] refresh, [13] unused, [14] layouts,
-//         [15] goss_top, [16] goss_other
+//         [15] goss_top, [16] goss_other, [17] precision (0: single, 1: double histograms)
 // info out: [0] best_iter, [1] trees, [2] t_bins, [3] t_rowbins, [4] t_trees_total, [5] t_subset,
 //           [6] t_grow, [7] t_score, [8] train_rows_nnz_kept, [9] t_root, [10] t_partition,
 //           [11] t_big_splits, [12] t_small_splits, [13] n_big, [14] n_small
-static void* train_impl(TrainData& D, const float* y, const float* y_tun, const int32_t* slot_of,
-                        const double* params, double* out_tun, double* out_held, double* info) {
+template <class HB>
+static void* train_t(TrainData& D, const float* y, const float* y_tun, const int32_t* slot_of,
+                     const double* params, double* out_tun, double* out_held, double* info) {
+  using GHValue = decltype(HB::g);
   const int threads = static_cast<int>(params[0]);
   const int max_bin = std::min(255, static_cast<int>(params[1]));
   const int num_leaves = static_cast<int>(params[2]);
@@ -1223,7 +1225,7 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
   double t_subset = 0, t_grow = 0, t_score = 0, t_root = 0, t_part = 0, t_big = 0, t_small = 0;
   int64_t n_big = 0, n_small = 0;
   auto t_trees = Clock::now();
-  std::vector<HBVec> pool;  // histogram buffers, reused across splits and trees
+  std::vector<HBVec<HB>> pool;  // histogram buffers, reused across splits and trees
 
   struct Layout {
     std::vector<int> used, loc, cf;
@@ -1473,7 +1475,7 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
       int64_t begin, end;
       double G, H;
       int64_t C;
-      HBVec hist;
+      HBVec<HB> hist;
       Split best;
       int parent_node;  // node index whose child pointer leads here (-1 for root)
       bool is_left;
@@ -1484,7 +1486,7 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
     std::vector<int64_t> order(rows);
     auto get_hist =
         [&]() {  // buffers are reused across splits and trees (contents are always overwritten)
-          HBVec v;
+          HBVec<HB> v;
           if (!pool.empty()) {
             v = std::move(pool.back());
             pool.pop_back();
@@ -1912,6 +1914,14 @@ static void* train_impl(TrainData& D, const float* y, const float* y_tun, const 
   model->index();
   return model;
 }
+
+static void* train_impl(TrainData& D, const float* y, const float* y_tun, const int32_t* slot_of,
+                        const double* params, double* out_tun, double* out_held, double* info) {
+  if (params[17] != 0) return train_t<HB64>(D, y, y_tun, slot_of, params, out_tun, out_held, info);
+  return train_t<HB32>(D, y, y_tun, slot_of, params, out_tun, out_held, info);
+}
+
+extern "C" {
 
 // Streaming binned input: the float matrix never exists whole. medsboost_binner_new, then
 // medsboost_binner_add for each row shard (CSC with m_cols columns, int64 column pointers, int32
