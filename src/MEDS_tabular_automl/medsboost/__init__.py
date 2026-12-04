@@ -129,6 +129,7 @@ from __future__ import annotations
 import contextlib
 import ctypes as ct
 import importlib.util
+import json
 import logging
 import math
 import os
@@ -199,6 +200,7 @@ def check_inputs(X_train, y_train, X_tuning, y_tuning) -> None:
 
 
 I64P, I32P, F32P, F64P = (ct.POINTER(t) for t in (ct.c_int64, ct.c_int32, ct.c_float, ct.c_double))
+U8P, U32P = ct.POINTER(ct.c_uint8), ct.POINTER(ct.c_uint32)
 
 
 def library_path() -> Path:
@@ -418,6 +420,28 @@ def library() -> ct.CDLL:
     lib.medsboost_binner_drop_rare.argtypes = [ct.c_void_p, ct.c_int64]
     lib.medsboost_binner_free.restype = None
     lib.medsboost_binner_free.argtypes = [ct.c_void_p]
+    lib.medsboost_binner_view.restype = ct.c_int
+    lib.medsboost_binner_view.argtypes = [ct.c_void_p, I64P, ct.POINTER(ct.c_void_p)]
+    lib.medsboost_binner_bounds.restype = ct.c_int64
+    lib.medsboost_binner_bounds.argtypes = [ct.c_void_p]
+    lib.medsboost_binner_feats.restype = ct.c_int
+    lib.medsboost_binner_feats.argtypes = [ct.c_void_p, I32P, I32P, I64P, F32P]
+    lib.medsboost_binner_import.restype = ct.c_void_p
+    lib.medsboost_binner_import.argtypes = [
+        I64P,
+        I64P,
+        U8P,
+        U8P,
+        I64P,
+        U32P,
+        I32P,
+        I32P,
+        I64P,
+        F32P,
+        ct.c_int,
+    ]
+    lib.medsboost_predict_binned.restype = ct.c_int
+    lib.medsboost_predict_binned.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, F64P]
     lib.medsboost_train_binned.restype = ct.c_void_p
     lib.medsboost_train_binned.argtypes = [ct.c_void_p, F32P, ct.c_void_p, F32P, I32P, F64P, F64P, F64P]
     lib.medsboost_train_rows.restype = ct.c_void_p
@@ -594,6 +618,137 @@ class BinnedMatrix:
         lib = library()
         _check(lib, lib.medsboost_binner_finish(self._handle) == 0)
         self.finished = True
+
+    # Arrays of a saved matrix: name, dtype, index of its size in the view's sizes (None: m + 1).
+    _ARRAYS = (
+        ("ptr", np.int64, None),
+        ("bin", np.uint8, 6),
+        ("bytes", np.uint8, 7),
+        ("bpos", np.int64, 8),
+        ("brow", np.uint32, 8),
+    )
+    _FORMAT = 1
+
+    def _feats(self) -> dict[str, np.ndarray]:
+        """The bins of every column (count, zero bin, upper bounds), as flat arrays."""
+        lib = library()
+        m, bounds = self.n_columns, int(lib.medsboost_binner_bounds(self._handle))
+        f = {
+            "nbin": np.zeros(m, np.int32),
+            "zero_bin": np.zeros(m, np.int32),
+            "ub_off": np.zeros(m + 1, np.int64),
+            "ub": np.zeros(max(bounds, 1), np.float32),
+        }
+        status = lib.medsboost_binner_feats(
+            self._handle,
+            _ptr(f["nbin"], I32P),
+            _ptr(f["zero_bin"], I32P),
+            _ptr(f["ub_off"], I64P),
+            _ptr(f["ub"], F32P),
+        )
+        _check(lib, status == 0)
+        f["ub"] = f["ub"][:bounds]
+        return f
+
+    def save(self, path) -> None:
+        """Writes a finished matrix to the directory ``path`` (created), for :meth:`load`: a hyperparameter
+        sweep can then bin its data once. Not after :meth:`MedsBoost.fit_binned`, which takes the data over.
+
+        Examples:
+            >>> import tempfile
+            >>> X = sp.random(300, 20, density=0.3, format="csr", random_state=0, dtype=np.float32)
+            >>> tr = BinnedMatrix(20, max_bin=15, threads=2)
+            >>> tr.add(X[:200])
+            >>> tr.finish()
+            >>> with tempfile.TemporaryDirectory() as d:
+            ...     tr.save(d)
+            ...     back = BinnedMatrix.load(d, threads=2)
+            ...     same = all(np.array_equal(a, b) for a, b in zip(tr._arrays(), back._arrays()))
+            >>> same, back.stats["rows"], back.max_bin
+            (True, 200, 15)
+        """
+        if not self.finished or self.consumed:
+            raise ValueError("save() needs a finished BinnedMatrix that fit_binned has not taken over")
+        out = Path(path)
+        out.mkdir(parents=True, exist_ok=True)
+        sizes, arrays = self._view()
+        for (name, _, _), a in zip(self._ARRAYS, arrays, strict=True):
+            np.save(out / f"{name}.npy", a)
+        for name, a in self._feats().items():
+            np.save(out / f"{name}.npy", a)
+        meta = {"format": self._FORMAT, "sizes": [int(v) for v in sizes], "sample_k": self.sample_k}
+        (out / "meta.json").write_text(json.dumps(meta))
+
+    def _view(self) -> tuple[np.ndarray, list[np.ndarray]]:
+        """The sizes and the store's arrays (views of the library's memory, valid while it is unchanged)."""
+        lib = library()
+        sizes = np.zeros(10, np.int64)
+        ptrs = (ct.c_void_p * 5)()
+        _check(lib, lib.medsboost_binner_view(self._handle, _ptr(sizes, I64P), ptrs) == 0)
+        arrays = []
+        for (_, dtype, k), p in zip(self._ARRAYS, ptrs, strict=True):
+            n = int(sizes[0]) + 1 if k is None else int(sizes[k])
+            if n == 0 or not p:
+                arrays.append(np.zeros(0, dtype))
+                continue
+            c_type = np.ctypeslib.as_ctypes_type(np.dtype(dtype))
+            arrays.append(np.ctypeslib.as_array(ct.cast(p, ct.POINTER(c_type)), shape=(n,)))
+        return sizes, arrays
+
+    def _arrays(self) -> list[np.ndarray]:
+        """Copies of the store's arrays and bins (for tests)."""
+        _, arrays = self._view()
+        return [a.copy() for a in arrays] + list(self._feats().values())
+
+    @classmethod
+    def load(cls, path, threads: int = 0, frozen_from: BinnedMatrix | None = None) -> BinnedMatrix:
+        """A finished matrix written by :meth:`save`.
+
+        An evaluation matrix (:meth:`frozen`) needs the training
+        matrix it was binned with, whose bins it must have.
+        """
+        src = Path(path)
+        meta = json.loads((src / "meta.json").read_text())
+        if meta.get("format") != cls._FORMAT:
+            raise ValueError(f"{src}: binned matrix format {meta.get('format')}, expected {cls._FORMAT}")
+        sizes = np.asarray(meta["sizes"], dtype=np.int64)
+        frozen = bool(sizes[5])
+        if frozen != (frozen_from is not None):
+            raise ValueError(f"{src}: an evaluation matrix loads with frozen_from, a training one without")
+        arrays = [np.load(src / f"{name}.npy", mmap_mode="r") for name, _, _ in cls._ARRAYS]
+        feats = {k: np.load(src / f"{k}.npy") for k in ("nbin", "zero_bin", "ub_off", "ub")}
+        m = int(sizes[0])
+        expected = [m + 1 if k is None else int(sizes[k]) for _, _, k in cls._ARRAYS]
+        for (name, dtype, _), a, n in zip(cls._ARRAYS, arrays, expected, strict=True):
+            if a.dtype != dtype or a.shape != (n,):
+                raise ValueError(f"{src}: {name}.npy is {a.dtype}{a.shape}, expected {np.dtype(dtype)}({n},)")
+        if frozen_from is not None:
+            train = frozen_from._feats()
+            if any(not np.array_equal(train[k], feats[k]) for k in train):
+                raise ValueError(f"{src}: its bins are not those of the given training matrix")
+        out = cls.__new__(cls)
+        out._handle = None
+        out.finished, out.consumed, out.frozen_from = True, False, frozen_from
+        out.n_columns, out.max_bin, out.sample_k = m, int(sizes[4]), int(meta.get("sample_k", sizes[3]))
+        out.threads = (
+            (int(threads) or frozen_from.threads) if frozen_from else resolve_threads(int(threads or 0))
+        )
+
+        def ptr(a, t):
+            a = np.ascontiguousarray(a) if len(a) else np.zeros(1, a.dtype)
+            return a, ct.cast(a.ctypes.data, t)
+
+        keep = [ptr(a, t) for a, t in zip(arrays, (I64P, U8P, U8P, I64P, U32P), strict=True)]
+        fk = [
+            ptr(feats[k], t) for k, t in (("nbin", I32P), ("zero_bin", I32P), ("ub_off", I64P), ("ub", F32P))
+        ]
+        lib = library()
+        out._handle = lib.medsboost_binner_import(
+            _ptr(sizes, I64P), *(p for _, p in keep), *(p for _, p in fk), out.threads
+        )
+        del keep, fk, arrays
+        _check(lib, out._handle)
+        return out
 
     @property
     def stats(self) -> dict:
@@ -1018,6 +1173,42 @@ class MedsBoost:
     def predict_proba(self, X) -> np.ndarray:
         """Probability of the positive class for each row of X."""
         return 1.0 / (1.0 + np.exp(-self.predict_raw(X)))
+
+    def predict_raw_binned(self, rows: BinnedMatrix) -> np.ndarray:
+        """Log-odds for each row of a finished :meth:`BinnedMatrix.frozen` matrix binned with this model's
+        training bins: the same scores as :meth:`predict_raw` on those rows, without the float values.
+
+        Examples:
+            >>> X = sp.random(600, 40, density=0.3, format="csr", random_state=0, dtype=np.float32)
+            >>> y = (X[:, 0].toarray().ravel() + X[:, 1].toarray().ravel() > 0.6).astype(np.float32)
+            >>> tr = BinnedMatrix(40, max_bin=15, threads=2)
+            >>> tr.add(X[:400])
+            >>> tr.finish()
+            >>> tu, ho = BinnedMatrix.frozen(tr), BinnedMatrix.frozen(tr)
+            >>> tu.add(X[400:500])
+            >>> tu.finish()
+            >>> ho.add(X[500:])
+            >>> ho.finish()
+            >>> kw = dict(threads=2, num_leaves=15, min_child_samples=5, max_rounds=40, early_stopping=10)
+            >>> m = MedsBoost(**kw).fit_binned(tr, y[:400], tu, y[400:500])
+            >>> bool(np.allclose(m.predict_raw_binned(ho), m.predict_raw(X[500:]), rtol=0, atol=1e-12))
+            True
+        """
+        if self._handle is None:
+            raise RuntimeError("model is not trained or loaded")
+        if not rows.finished or rows.frozen_from is None:
+            raise ValueError("predict_raw_binned needs a finished frozen() BinnedMatrix")
+        lib = library()
+        out = np.zeros(rows.n_rows)
+        status = lib.medsboost_predict_binned(
+            self._handle, rows._handle, int(self.params["threads"]), _ptr(out, F64P)
+        )
+        _check(lib, status == 0)
+        return out
+
+    def predict_proba_binned(self, rows: BinnedMatrix) -> np.ndarray:
+        """Probability of the positive class for each row of a frozen :class:`BinnedMatrix`."""
+        return 1.0 / (1.0 + np.exp(-self.predict_raw_binned(rows)))
 
     @property
     def num_trees(self) -> int:

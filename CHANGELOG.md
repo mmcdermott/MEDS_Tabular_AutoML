@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `medsboost` sweeps no longer read and bin the shards on every trial. With `data_loading_params.cache_matrices`
+    (the default), the streaming launcher caches its binned train, tuning and held-out matrices under `cache_dir`
+    (`binned/`), keyed on the input files, the kept columns and the binning settings, and later trials load them.
+    The held-out split is scored from its bins instead of reading its float shards again. Same models and scores
+    as without the cache. On a MIMIC-IV task (455k columns, 3 seeds), a later trial takes 16 s instead of 41 s
+    (loading 6.5 s instead of 29 s, held-out scoring 0.3 s instead of 3 s) at the same 2.4 GB peak, against 22 s
+    and 5.1 GB for `stream_binned=false` with the matrix cache. The binned cache takes 0.7 GB on disk (the matrix
+    cache 3.8 GB). A damaged cached matrix is binned again.
+
 ## 0.7.1
 
 `medsboost` no longer loses accuracy when trained on millions of rows: it switches to double-precision

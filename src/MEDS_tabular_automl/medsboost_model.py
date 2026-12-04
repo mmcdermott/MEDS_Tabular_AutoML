@@ -1,4 +1,9 @@
+import contextlib
+import hashlib
+import json
 import logging
+import os
+import shutil
 import time
 from pathlib import Path
 
@@ -143,11 +148,15 @@ class MedsBoostModel(GradientBoostedTreesModel):
 
     def _build_binned(self):
         """Bins the training rows shard by shard into medsboost's compact store: the float matrices never
-        exist whole (predictions read their split's shards again, one at a time).
+        exist whole. The splits scored after training are binned the same way, with the training bins.
 
         A single model gets the train split and the tuning split (binned with the training bins). An ensemble
         gets one matrix that its members share: the train split, followed by the tuning split with
         ``ensemble.pool_tuning``, with the subject id of each row.
+
+        With ``data_loading_params.cache_matrices`` (and no imputer or scaler), the binned matrices are also
+        written under ``cache_dir``, so the later trials of a sweep load them instead of reading and binning
+        the shards again (see :meth:`_binned_cache`).
         """
         ensemble = self._ensemble_members() > 1
         splits = [self.itrain]
@@ -164,24 +173,116 @@ class MedsBoostModel(GradientBoostedTreesModel):
         model = self._ensemble(params) if ensemble else MedsBoost(**params)
         bp = model.binning_params(prevalence)
         sample_k = int(self.cfg.get("bin_sample_k") or 4096)
-        self.slots = column_slots(self.itrain)
-        train = BinnedMatrix(len(self.slots), max_bin=bp["max_bin"], sample_k=sample_k, threads=bp["threads"])
-        y_train = np.concatenate([self._add_shards(it, train) for it in splits])
-        train.finish()
         min_nnz = int(self.cfg.get("min_column_nnz") or 0)
-        if min_nnz > 1:
-            usable = train.drop_rare(min_nnz)
-            logger.info(f"medsboost: {usable} usable columns of {len(self.slots)} (min_column_nnz={min_nnz})")
+        self.slots = column_slots(self.itrain)
+        self._cache = self._binned_cache(splits, bp["max_bin"], sample_k, min_nnz)
+        train, y_train = self._load_binned("train", threads=bp["threads"])
+        if train is None:
+            train = BinnedMatrix(
+                len(self.slots), max_bin=bp["max_bin"], sample_k=sample_k, threads=bp["threads"]
+            )
+            y_train = np.concatenate([self._add_shards(it, train) for it in splits])
+            train.finish()
+            if min_nnz > 1:
+                usable = train.drop_rare(min_nnz)
+                logger.info(
+                    f"medsboost: {usable} usable columns of {len(self.slots)} (min_column_nnz={min_nnz})"
+                )
+            self._save_binned("train", train, y_train)
         logger.info(f"medsboost: binned store {train.stats}")
+        # Empty matrices with the training bins, for the splits scored after training (the training
+        # matrix's data goes to the trainer).
+        self._eval_bins = {meds.held_out_split: BinnedMatrix.frozen(train)}
+        self._binned_scores = {}
         self.groups = None
         if ensemble:
+            self._eval_bins[meds.tuning_split] = BinnedMatrix.frozen(train)
             groups = np.concatenate([self._subject_ids(it) for it in splits])
             self.binned = (train, y_train, groups)
             return
-        tuning = BinnedMatrix.frozen(train)
-        y_tuning = self._add_shards(self.ituning, tuning)
-        tuning.finish()
+        tuning, y_tuning = self._load_binned(meds.tuning_split, frozen_from=train)
+        if tuning is None:
+            tuning = BinnedMatrix.frozen(train)
+            y_tuning = self._add_shards(self.ituning, tuning)
+            tuning.finish()
+            self._save_binned(meds.tuning_split, tuning, y_tuning)
         self.binned = (train, y_train, tuning, y_tuning)
+
+    def _binned_cache(self, train_splits: list, max_bin: int, sample_k: int, min_nnz: int) -> Path | None:
+        """The directory of this run's binned matrices under ``cache_dir`` (None: no cache).
+
+        Its name is a digest of everything the matrices depend on: each split's input files (paths, sizes,
+        mtimes, as the matrix cache), the kept columns, the splits pooled for training and the binning
+        settings. A sweep whose trials share these (any hyperparameters but ``max_bin``, whose profile
+        default depends only on the prevalence) bins its data once; files that change invalidate it.
+        """
+        if not self.cfg.get("data_loading_params", {}).get("cache_matrices", False):
+            return None
+        its = (self.itrain, self.ituning, self.iheld_out)
+        if any(
+            getattr(it, "imputer", None) is not None or getattr(it, "scaler", None) is not None for it in its
+        ):
+            return None
+        key = {
+            "version": 1,
+            "train": [it.split for it in train_splits],
+            "inputs": {it.split: it.input_fingerprint() for it in its},
+            "columns": self.itrain.columns_fingerprint(),
+            "max_bin": int(max_bin),
+            "sample_k": int(sample_k),
+            "min_column_nnz": int(min_nnz),
+        }
+        digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:20]
+        return Path(self.cfg.path.cache_dir) / "binned" / f"medsboost-{digest}"
+
+    def _load_binned(self, name: str, threads: int = 0, frozen_from: BinnedMatrix | None = None):
+        """A cached binned matrix and its labels, or (None, None) when there is none (or it is unreadable)."""
+        cache = getattr(self, "_cache", None)
+        if cache is None or not (cache / name).is_dir():
+            return None, None
+        start = time.perf_counter()
+        error = None
+        try:
+            matrix = BinnedMatrix.load(cache / name, threads=threads, frozen_from=frozen_from)
+            y = np.load(cache / name / "y.npy")
+        except (OSError, ValueError, RuntimeError) as e:
+            error = str(e)
+        if error is not None:
+            # Removed (after the exception, which holds the memory-mapped files open on Windows) so that
+            # the matrix binned again replaces it.
+            logger.warning(
+                f"medsboost: binning the {name} rows again; the cached ones in {cache} are unusable: {error}"
+            )
+            stale = cache / f".stale.{name}.{os.getpid()}.{time.time_ns()}"
+            with contextlib.suppress(OSError):
+                (cache / name).rename(stale)
+            shutil.rmtree(stale, ignore_errors=True)
+            return None, None
+        logger.info(
+            f"medsboost: loaded the binned {name} rows from {cache} in {time.perf_counter() - start:.1f}s"
+        )
+        return matrix, y
+
+    def _save_binned(self, name: str, matrix: BinnedMatrix, y: np.ndarray) -> None:
+        """Writes a binned matrix and its labels to the cache (atomically: a trial finishing the same matrix
+        first wins).
+
+        A failure (e.g. a full disk) only costs the next trials the binning.
+        """
+        cache = getattr(self, "_cache", None)
+        if cache is None or (cache / name).exists():
+            return
+        tmp = cache.parent / f".{cache.name}.{name}.{os.getpid()}.{time.time_ns()}"
+        try:
+            matrix.save(tmp)
+            np.save(tmp / "y.npy", np.asarray(y))
+            cache.mkdir(parents=True, exist_ok=True)
+            tmp.rename(cache / name)
+            logger.info(f"medsboost: cached the binned {name} rows in {cache}")
+        except OSError as e:
+            if not (cache / name).exists():
+                logger.warning(f"medsboost: could not cache the binned {name} rows in {cache}: {e}")
+            shutil.rmtree(tmp, ignore_errors=True)
 
     @staticmethod
     def _add_shards(it: TabularDataset, matrix: BinnedMatrix) -> np.ndarray:
@@ -193,6 +294,28 @@ class MedsBoostModel(GradientBoostedTreesModel):
             ys.append(np.asarray(y, dtype=np.float32))
             del X
         return np.concatenate(ys)
+
+    def _predict_binned(self, split: str) -> tuple[np.ndarray, np.ndarray]:
+        """Labels and probabilities of a split scored from its binned rows (cached, or binned from its shards
+        once): the same scores as from the float rows."""
+        if split in self._binned_scores:
+            return self._binned_scores[split]
+        template = self._eval_bins.pop(split)
+        start = time.perf_counter()
+        rows, y = self._load_binned(split, frozen_from=template)
+        if rows is None:
+            rows = template
+            y = self._add_shards(self.ituning if split == meds.tuning_split else self.iheld_out, rows)
+            rows.finish()
+            self._save_binned(split, rows, y)
+        p = self.model.predict_proba_binned(rows)
+        rows.free()
+        template.free()
+        logger.info(
+            f"medsboost: scored the {split} split from its bins in {time.perf_counter() - start:.1f}s"
+        )
+        self._binned_scores[split] = (y, p)
+        return y, p
 
     def _predict_shards(self, it: TabularDataset) -> tuple[np.ndarray, np.ndarray]:
         """Labels and probabilities of a split, reading and scoring one shard at a time."""
@@ -375,6 +498,8 @@ class MedsBoostModel(GradientBoostedTreesModel):
             and self.itrain is not None
             and split in (meds.tuning_split, meds.held_out_split)
         ):
+            if split in getattr(self, "_binned_scores", {}) or split in getattr(self, "_eval_bins", {}):
+                return self._predict_binned(split)
             return self._predict_shards(self.ituning if split == meds.tuning_split else self.iheld_out)
         if split == meds.tuning_split:
             X, y = self.dtuning

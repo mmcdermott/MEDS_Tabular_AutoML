@@ -241,6 +241,12 @@ class MedsBoostEnsemble:
             raise RuntimeError("the ensemble is not fitted")
         return np.mean([m.predict_proba(X) for m in self.models], axis=0)
 
+    def predict_proba_binned(self, rows) -> np.ndarray:
+        """:meth:`predict_proba` from a frozen BinnedMatrix of the members' shared training bins."""
+        if not self.models:
+            raise RuntimeError("the ensemble is not fitted")
+        return np.mean([m.predict_proba_binned(rows) for m in self.models], axis=0)
+
     @property
     def num_trees(self) -> int:
         return int(sum(m.num_trees for m in self.models))
