@@ -489,6 +489,22 @@ class TabularDataset(TimeableMixin):
             return self._get_data_from_matrix_cache()
         return self.get_data_shards(range(len(self._data_shards)))
 
+    def input_fingerprint(self) -> str:
+        """A digest of this split's inputs (block and label files: paths, sizes, mtimes), as in the matrix
+        cache's key: it changes whenever the data would."""
+        files_by_shard = [get_model_files(self.cfg, self.split, shard) for shard in self._data_shards]
+        return self._matrix_cache_dir(files_by_shard).name
+
+    def columns_fingerprint(self) -> str:
+        """A digest of the columns this config keeps (its code masks)."""
+        if not hasattr(self, "codes_set") or self.codes_set is None:
+            return "all"
+        h = hashlib.sha256()
+        for agg in sorted(self.code_masks):
+            h.update(agg.encode())
+            h.update(np.packbits(np.asarray(self.code_masks[agg], dtype=bool)).tobytes())
+        return h.hexdigest()[:20]
+
     def _matrix_cache_dir(self, files_by_shard: list[list[Path]]) -> Path:
         """Cache directory for this split's unfiltered matrix, keyed on its inputs (paths, sizes, mtimes)."""
         label_dir = Path(self.cfg.path.input_label_dir) / self.split

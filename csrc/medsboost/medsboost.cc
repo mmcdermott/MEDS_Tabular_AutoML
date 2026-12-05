@@ -35,6 +35,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -1988,6 +1989,201 @@ int64_t medsboost_binner_drop_rare(void* b, int64_t min_nnz) {
 }
 
 void medsboost_binner_free(void* b) { delete static_cast<Binner*>(b); }
+
+// A finished binner as arrays, so the caller can store it and rebuild it later (a hyperparameter
+// sweep then bins its data once): medsboost_binner_view gives the sizes and the store's own arrays
+// (no copy, valid until the binner changes or is freed), medsboost_binner_feats copies the bins,
+// and medsboost_binner_import rebuilds a finished binner from them. sizes: [0] m, [1] n, [2] input
+// nnz, [3] sample_k, [4] max_bin, [5] frozen, [6] entries,
+//        [7] row bytes, [8] skip entries, [9] bin bounds (all columns)
+// arrays: [0] ptr (m + 1 int64), [1] bin (entries uint8), [2] row bytes (uint8),
+//         [3] bpos (skip entries int64), [4] brow (skip entries uint32)
+int medsboost_binner_view(const void* b, int64_t* sizes, const void** arrays) {
+  return c_call<int>(-1, [&] {
+    const Binner& B = *static_cast<const Binner*>(b);
+    if (!B.done || B.st.raw != nullptr)
+      throw std::invalid_argument(
+          "medsboost_binner_view needs a finished binner that holds its data");
+    int64_t bounds = 0;
+    for (const Feat& f : B.feats) bounds += static_cast<int64_t>(f.ub.size());
+    const int64_t v[10] = {B.m,
+                           B.n,
+                           B.nnz_in,
+                           B.sample_k,
+                           B.max_bin,
+                           B.frozen ? 1 : 0,
+                           static_cast<int64_t>(B.st.bin.size()),
+                           static_cast<int64_t>(B.st.bytes.size()),
+                           static_cast<int64_t>(B.st.bpos.size()),
+                           bounds};
+    std::copy(v, v + 10, sizes);
+    arrays[0] = B.st.ptr.data();
+    arrays[1] = B.st.bin.data();
+    arrays[2] = B.st.bytes.data();
+    arrays[3] = B.st.bpos.data();
+    arrays[4] = B.st.brow.data();
+    return 0;
+  });
+}
+
+// Bin bounds over all columns (the size of medsboost_binner_feats's ub).
+int64_t medsboost_binner_bounds(const void* b) {
+  int64_t bounds = 0;
+  for (const Feat& f : static_cast<const Binner*>(b)->feats)
+    bounds += static_cast<int64_t>(f.ub.size());
+  return bounds;
+}
+
+// The bins of every column: nbin and zero_bin (m int32 each), ub_off (m + 1 int64), ub (bounds).
+int medsboost_binner_feats(const void* b, int32_t* nbin, int32_t* zero_bin, int64_t* ub_off,
+                           float* ub) {
+  return c_call<int>(-1, [&] {
+    const Binner& B = *static_cast<const Binner*>(b);
+    ub_off[0] = 0;
+    for (int64_t c = 0; c < B.m; ++c) {
+      const Feat& f = B.feats[c];
+      nbin[c] = f.nbin;
+      zero_bin[c] = f.zero_bin;
+      std::copy(f.ub.begin(), f.ub.end(), ub + ub_off[c]);
+      ub_off[c + 1] = ub_off[c] + static_cast<int64_t>(f.ub.size());
+    }
+    return 0;
+  });
+}
+
+void* medsboost_binner_import(const int64_t* sizes, const int64_t* ptr, const uint8_t* bin,
+                              const uint8_t* bytes, const int64_t* bpos, const uint32_t* brow,
+                              const int32_t* nbin, const int32_t* zero_bin, const int64_t* ub_off,
+                              const float* ub, int threads) {
+  return c_call<void*>(nullptr, [&] {
+    const int64_t m = sizes[0], n = sizes[1], E = sizes[6], nbytes = sizes[7], nskip = sizes[8];
+    auto bad = [](const char* what) {
+      throw std::invalid_argument(std::string("medsboost_binner_import: ") + what);
+    };
+    if (m < 0 || n < 0 || n > std::numeric_limits<int32_t>::max() || E < 0 || nbytes < 0)
+      bad("bad sizes");
+    if (sizes[4] < 1 || sizes[4] > 255) bad("bad max_bin");
+    if (nskip != (E + kSkip - 1) / kSkip + 1) bad("skip index size does not match the entries");
+    if (ptr[0] != 0 || ptr[m] != E) bad("column pointers do not match the entries");
+    for (int64_t c = 0; c < m; ++c)
+      if (ptr[c + 1] < ptr[c]) bad("column pointers are not ascending");
+    for (int64_t k = 0; k < nskip; ++k)
+      if (bpos[k] < 0 || bpos[k] > nbytes || brow[k] >= std::max<int64_t>(n, 1))
+        bad("bad skip index");
+    if (ub_off[0] != 0 || ub_off[m] != sizes[9]) bad("bin bounds do not match their offsets");
+    auto* B = new Binner(m, static_cast<int>(sizes[4]), sizes[3], threads);
+    std::unique_ptr<Binner> own(B);
+    B->n = n;
+    B->nnz_in = sizes[2];
+    B->frozen = sizes[5] != 0;
+    std::vector<std::vector<uint32_t>>().swap(B->buf_row);
+    std::vector<std::vector<float>>().swap(B->buf_val);
+    for (int64_t c = 0; c < m; ++c) {
+      Feat& f = B->feats[c];
+      const int64_t a = ub_off[c], e = ub_off[c + 1];
+      if (e < a || nbin[c] != e - a || nbin[c] > 255 ||
+          (nbin[c] > 0 && (zero_bin[c] < 0 || zero_bin[c] >= nbin[c])))
+        bad("bad bins");
+      f.nbin = nbin[c];
+      f.zero_bin = zero_bin[c];
+      f.ub.assign(ub + a, ub + e);
+      B->settled[c] = 1;
+    }
+    // Every entry: a bin of its column (or 255, the zero bin), a row in [0, n) above the column's
+    // previous one, with the skip index at every kSkip-th entry: a damaged file cannot make
+    // training read or write out of bounds.
+    int bad_col = 0;
+#pragma omp parallel for schedule(dynamic, 256) reduction(| : bad_col)
+    for (int64_t c = 0; c < m; ++c) {
+      const int64_t a = ptr[c], e = ptr[c + 1];
+      if (a == e) continue;
+      const uint8_t* end = bytes + nbytes;
+      const uint8_t* q = bytes + bpos[a / kSkip];
+      for (int64_t k = a - a % kSkip; k < a && q < end; ++k)
+        while (q < end && (*q++ & 128)) {
+        }
+      int64_t r = -1;
+      for (int64_t j = a; j < e; ++j) {
+        if (bin[j] != 255 && bin[j] >= nbin[c]) {
+          bad_col = 1;
+          break;
+        }
+        if (j % kSkip == 0 && bytes + bpos[j / kSkip] != q) {
+          bad_col = 1;
+          break;
+        }
+        uint32_t v = 0;
+        int shift = 0;
+        bool more = true;
+        while (more) {
+          if (q >= end || shift > 28) {
+            more = false;
+            v = std::numeric_limits<uint32_t>::max();
+            break;
+          }
+          v |= static_cast<uint32_t>(*q & 127) << shift;
+          more = (*q++ & 128) != 0;
+          shift += 7;
+        }
+        const int64_t row = j == a ? static_cast<int64_t>(v) : r + v;
+        if (v == std::numeric_limits<uint32_t>::max() || row >= n || (j > a && v == 0) ||
+            (j % kSkip == 0 && brow[j / kSkip] != row)) {
+          bad_col = 1;
+          break;
+        }
+        r = row;
+      }
+    }
+    if (bad_col) bad("damaged entries (bins, rows or skip index)");
+    ColStore& st = B->st;
+    st.n = n;
+    st.m = m;
+    st.ptr.assign(ptr, ptr + m + 1);
+    st.bin.assign(bin, bin + E);
+    st.bytes.assign(bytes, bytes + nbytes);
+    st.bpos.assign(bpos, bpos + nskip);
+    st.brow.assign(brow, brow + nskip);
+    B->done = true;
+    return static_cast<void*>(own.release());
+  });
+}
+
+// Raw scores (log-odds) of the rows of a finished frozen binner holding the model's training bins,
+// without the float values: the trees split on bins. Same scores as medsboost_predict on those
+// rows.
+int medsboost_predict_binned(const void* model, const void* binner, int threads, double* out) {
+  return c_call<int>(-1, [&] {
+    const Model& M = *static_cast<const Model*>(model);
+    const Binner& B = *static_cast<const Binner*>(binner);
+    if (!B.done || !B.frozen || B.st.raw != nullptr)
+      throw std::invalid_argument("medsboost_predict_binned needs a finished frozen binner");
+    if (B.m != M.m_cols)
+      throw std::invalid_argument("the binner and the model have different columns");
+    for (size_t i = 0; i < M.fids.size(); ++i) {
+      const Feat& a = M.fs[i];
+      const Feat& b = B.feats[M.fids[i]];
+      if (a.nbin != b.nbin || a.zero_bin != b.zero_bin || a.ub != b.ub)
+        throw std::invalid_argument("the binner's bins are not the model's training bins");
+    }
+    omp_set_num_threads(std::max(1, threads));
+    ColBins cb = B.to_colbins();
+    const int64_t n = cb.n;
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; ++i) out[i] = M.init;
+    for (const Tree& t : M.trees) {
+      if (t.leaf_value.size() == 1) {
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < n; ++i) out[i] += t.leaf_value[0];
+        continue;
+      }
+      std::vector<const uint8_t*> d(t.nodes.size());
+      for (size_t k = 0; k < t.nodes.size(); ++k) d[k] = cb.dense_bins(t.nodes[k].feat);
+#pragma omp parallel for schedule(static)
+      for (int64_t i = 0; i < n; ++i) out[i] += t.leaf_value[route_cols(t, cb, d, i, B.feats)];
+    }
+    return 0;
+  });
+}
 
 // Trains from finished binners (train, and a frozen one for the tuning rows). Takes over their
 // data: both binners are left empty (free them afterwards). params / outputs as medsboost_train,
