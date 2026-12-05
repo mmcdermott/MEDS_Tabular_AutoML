@@ -465,3 +465,77 @@ def test_backend_selection(monkeypatch):
     finally:
         monkeypatch.undo()
         engine.library.cache_clear()
+
+
+def medsboost_launcher(output: Path, labels: Path, cache_dir: Path | None, members: int = 1):
+    """The medsboost launcher on the tabularized test data, streaming (the default), small trees."""
+    from MEDS_tabular_automl.medsboost_model import MedsBoostModel
+
+    cfg = OmegaConf.merge(
+        dataset(output, labels, "train", 2, cache_dir).cfg,
+        {
+            "path": {"cache_dir": str(cache_dir) if cache_dir else "unused"},
+            "stream_binned": True,
+            "model": {"threads": 2, "num_leaves": 7, "min_child_samples": 2, "max_rounds": 30, "seed": 1},
+        },
+    )
+    if members > 1:
+        cfg = OmegaConf.merge(
+            cfg,
+            {
+                "ensemble": {
+                    "members": members,
+                    "member_params": [],
+                    "stop_fraction": 0.3,
+                    "pool_tuning": True,
+                }
+            },
+        )
+    return MedsBoostModel(cfg)
+
+
+def scores(model) -> dict:
+    model._build()
+    model._train()
+    return {split: model._predict(split) for split in ("tuning", "held_out")}
+
+
+@pytest.mark.skipif(
+    not importlib.util.find_spec("MEDS_tabular_automl.medsboost._medsboost"), reason="no medsboost"
+)
+@pytest.mark.parametrize("members", [1, 2])
+def test_medsboost_binned_cache_gives_the_same_scores(meds, tmp_path, monkeypatch, members):
+    """With data_loading_params.cache_matrices, the first run caches its binned matrices and later runs (the
+    trials of a sweep) load them instead of reading and binning the shards, with the same scores as without
+    the cache; a damaged cached matrix is binned again."""
+    from MEDS_tabular_automl.medsboost import BinnedMatrix
+
+    labels = tmp_path / "labels"
+    write_labels(meds, labels, duplicates=True)
+    tabularize(meds, tmp_path / "tab", labels, "python")
+    cache = tmp_path / "cache"
+    expected = scores(medsboost_launcher(tmp_path / "tab", labels, None, members))
+    first = scores(medsboost_launcher(tmp_path / "tab", labels, cache, members))
+    (built,) = (cache / "binned").iterdir()
+    assert {p.name for p in built.iterdir()} == {"train", "tuning", "held_out"}
+    add = BinnedMatrix.add
+
+    def no_binning(*args, **kwargs):
+        raise AssertionError("the shards were binned again")
+
+    monkeypatch.setattr(BinnedMatrix, "add", no_binning)
+    second = scores(medsboost_launcher(tmp_path / "tab", labels, cache, members))
+    monkeypatch.setattr(BinnedMatrix, "add", add)
+    for run in (first, second):
+        for split, (y, p) in expected.items():
+            assert np.array_equal(run[split][0], y), split
+            assert np.allclose(run[split][1], p, rtol=0, atol=1e-12), split
+
+    # A damaged cached matrix is ignored, binned again and replaced.
+    bins = np.load(built / "train" / "bin.npy")
+    bins[:] = 254
+    np.save(built / "train" / "bin.npy", bins)
+    third = scores(medsboost_launcher(tmp_path / "tab", labels, cache, members))
+    for split, (_, p) in expected.items():
+        assert np.allclose(third[split][1], p, rtol=0, atol=1e-12), split
+    assert not (np.load(built / "train" / "bin.npy") == 254).all()

@@ -4,4 +4,7 @@ binarize_task: True
 # first time it is loaded; later loads (e.g. the trials of a sweep) read the cache and apply their own code filter.
 # Same matrices as without the cache. Costs about one more copy of the task's tabularized data on disk. Not used
 # with an imputer or a normalizer. Set it to False to save the disk space.
+# medsboost's streaming path (model_launcher.stream_binned, the default) caches its binned matrices instead (about
+# 2 bytes per non-zero, a quarter of the tabularized data): the trials of a sweep then skip reading and binning
+# the shards. Same models and scores as without the cache.
 cache_matrices: True
