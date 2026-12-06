@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -24,6 +25,23 @@ logger = logging.getLogger(__name__)
 
 # Aggregations that share another's slot: a code's recency is one more alternative to its windowed counts.
 SLOT_OF_AGG = {"code/recency": "code/count", "code/group_recency": "code/group_count"}
+
+
+def _all_columns(it: TabularDataset) -> TabularDataset:
+    """A copy of a split's loader that keeps every tabularized column (no code mask)."""
+    full = copy.copy(it)
+    full.codes_set = None
+    full.code_masks = {agg: [True] * len(mask) for agg, mask in it.code_masks.items()}
+    full.__dict__.pop("_code_index_cache", None)
+    return full
+
+
+def _kept_of_all(it: TabularDataset) -> np.ndarray:
+    """Which columns of :func:`_all_columns`'s matrix the code masks of ``it`` keep."""
+    files = get_model_files(it.cfg, it.split, it._data_shards[0])
+    aggs = [f"static/{f.stem}" if f.stem in ("mean", "present") else f"{f.parent.stem}/{f.stem}"
+            for f in files]
+    return np.concatenate([np.asarray(it.code_masks[agg], dtype=bool) for agg in aggs])
 
 
 def _matrix_columns(it: TabularDataset):
@@ -156,7 +174,8 @@ class MedsBoostModel(GradientBoostedTreesModel):
 
         With ``data_loading_params.cache_matrices`` (and no imputer or scaler), the binned matrices are also
         written under ``cache_dir``, so the later trials of a sweep load them instead of reading and binning
-        the shards again (see :meth:`_binned_cache`).
+        the shards again (see :meth:`_binned_cache`). A single model then bins every column, and each trial
+        makes the columns its code masks drop unusable, so trials with different code thresholds share it.
         """
         ensemble = self._ensemble_members() > 1
         splits = [self.itrain]
@@ -174,16 +193,19 @@ class MedsBoostModel(GradientBoostedTreesModel):
         bp = model.binning_params(prevalence)
         sample_k = int(self.cfg.get("bin_sample_k") or 4096)
         min_nnz = int(self.cfg.get("min_column_nnz") or 0)
-        self.slots = column_slots(self.itrain)
-        self._cache = self._binned_cache(splits, bp["max_bin"], sample_k, min_nnz)
+        self._cache = self._binned_cache(splits, bp["max_bin"], sample_k, min_nnz, all_columns=not ensemble)
+        self._keep = _kept_of_all(self.itrain) if self._cache is not None and not ensemble else None
+        its = (self.itrain, self.ituning, self.iheld_out)
+        self._sources = {it.split: it if self._keep is None else _all_columns(it) for it in its}
+        self.slots = column_slots(self._sources[self.itrain.split])
         train, y_train = self._load_binned("train", threads=bp["threads"])
         if train is None:
             train = BinnedMatrix(
                 len(self.slots), max_bin=bp["max_bin"], sample_k=sample_k, threads=bp["threads"]
             )
-            y_train = np.concatenate([self._add_shards(it, train) for it in splits])
+            y_train = np.concatenate([self._add_shards(self._sources[it.split], train) for it in splits])
             train.finish()
-            if min_nnz > 1:
+            if min_nnz > 1 and self._keep is None:
                 usable = train.drop_rare(min_nnz)
                 logger.info(
                     f"medsboost: {usable} usable columns of {len(self.slots)} (min_column_nnz={min_nnz})"
@@ -203,12 +225,19 @@ class MedsBoostModel(GradientBoostedTreesModel):
         tuning, y_tuning = self._load_binned(meds.tuning_split, frozen_from=train)
         if tuning is None:
             tuning = BinnedMatrix.frozen(train)
-            y_tuning = self._add_shards(self.ituning, tuning)
+            y_tuning = self._add_shards(self._sources[meds.tuning_split], tuning)
             tuning.finish()
             self._save_binned(meds.tuning_split, tuning, y_tuning)
+        if self._keep is not None:
+            if min_nnz > 1:
+                train.drop_rare(min_nnz)
+            usable = train.keep_columns(self._keep)
+            logger.info(f"medsboost: {usable} usable columns of {len(self.slots)} binned")
         self.binned = (train, y_train, tuning, y_tuning)
 
-    def _binned_cache(self, train_splits: list, max_bin: int, sample_k: int, min_nnz: int) -> Path | None:
+    def _binned_cache(
+        self, train_splits: list, max_bin: int, sample_k: int, min_nnz: int, all_columns: bool = False
+    ) -> Path | None:
         """The directory of this run's binned matrices under ``cache_dir`` (None: no cache).
 
         Its name is a digest of everything the matrices depend on: each split's input files (paths, sizes,
@@ -227,10 +256,10 @@ class MedsBoostModel(GradientBoostedTreesModel):
             "version": 1,
             "train": [it.split for it in train_splits],
             "inputs": {it.split: it.input_fingerprint() for it in its},
-            "columns": self.itrain.columns_fingerprint(),
+            "columns": "all" if all_columns else self.itrain.columns_fingerprint(),
             "max_bin": int(max_bin),
             "sample_k": int(sample_k),
-            "min_column_nnz": int(min_nnz),
+            "min_column_nnz": 0 if all_columns else int(min_nnz),
         }
         digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:20]
         return Path(self.cfg.path.cache_dir) / "binned" / f"medsboost-{digest}"
@@ -305,7 +334,7 @@ class MedsBoostModel(GradientBoostedTreesModel):
         rows, y = self._load_binned(split, frozen_from=template)
         if rows is None:
             rows = template
-            y = self._add_shards(self.ituning if split == meds.tuning_split else self.iheld_out, rows)
+            y = self._add_shards(self._sources[split], rows)
             rows.finish()
             self._save_binned(split, rows, y)
         p = self.model.predict_proba_binned(rows)
@@ -436,6 +465,9 @@ class MedsBoostModel(GradientBoostedTreesModel):
                 f"{self.model.info['trees_trained']} after {time.perf_counter() - start:.1f}s "
                 f"({self.model.info['precision']} histograms)"
             )
+            if getattr(self, "_keep", None) is not None:
+                self._predict_binned(meds.held_out_split)
+                self.model.keep_columns(self._keep)
             return
         if members <= 1:
             self.model = MedsBoost(**params).fit(*self.dtrain, *self.dtuning, slots=self.slots)
