@@ -19,6 +19,7 @@ than over the one that was wrong, so the same mistake cannot reappear elsewhere 
 import re
 from pathlib import Path
 
+import optuna
 import pytest
 import yaml
 from hydra_plugins.hydra_optuna_sweeper._impl import create_params_from_overrides
@@ -89,3 +90,37 @@ def test_log_tagged_integer_parameters_stay_integer(config_name, key, value):
         f"{config_name} declares `{key}: {value}` over integer bounds, but the sweeper builds "
         f"{type(distribution).__name__}, so trials draw floats. Use `tag(log, int(interval(...)))`."
     )
+
+
+
+class Batches:
+    """Stands in for the Optuna sweeper: each sweep() adds n_trials trials of the given values."""
+
+    def __init__(self, values):
+        self.values, self.n_trials, self.n_jobs = iter(values), 9, 1
+        self.storage = self.study_name = None
+
+    def sweep(self, arguments):
+        study = optuna.create_study(storage=self.storage, study_name=self.study_name, load_if_exists=True,
+                                    direction="maximize")
+        for _ in range(self.n_trials):
+            study.tell(study.ask(), next(self.values))
+
+
+@pytest.mark.parametrize("values,patience,min_delta,run", [
+    ([0.5] * 9, 3, 0.0, 4),
+    ([0.5, 0.6, 0.6, 0.7, 0.7, 0.7, 0.7, 0.8, 0.9], 3, 0.0, 7),
+    ([0.5, 0.6, 0.601, 0.602, 0.603, 0.9, 0.9, 0.9, 0.9], 3, 0.01, 5),
+    ([0.5] * 9, None, 0.0, 9),
+])
+def test_patience(values, patience, min_delta, run):
+    from hydra_plugins.meds_tab_sweeper import PatientOptunaSweeper
+
+    sweeper = PatientOptunaSweeper.__new__(PatientOptunaSweeper)
+    sweeper.patience, sweeper.min_delta, sweeper.sweeper = patience, min_delta, Batches(values)
+    if patience is None:
+        sweeper.sweeper.storage = optuna.storages.InMemoryStorage()
+        sweeper.sweeper.study_name = "s"
+    sweeper.sweep([])
+    study = optuna.load_study(study_name=sweeper.sweeper.study_name, storage=sweeper.sweeper.storage)
+    assert len(study.trials) == run
