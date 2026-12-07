@@ -39,8 +39,9 @@ def _all_columns(it: TabularDataset) -> TabularDataset:
 def _kept_of_all(it: TabularDataset) -> np.ndarray:
     """Which columns of :func:`_all_columns`'s matrix the code masks of ``it`` keep."""
     files = get_model_files(it.cfg, it.split, it._data_shards[0])
-    aggs = [f"static/{f.stem}" if f.stem in ("mean", "present") else f"{f.parent.stem}/{f.stem}"
-            for f in files]
+    aggs = [
+        f"static/{f.stem}" if f.stem in ("mean", "present") else f"{f.parent.stem}/{f.stem}" for f in files
+    ]
     return np.concatenate([np.asarray(it.code_masks[agg], dtype=bool) for agg in aggs])
 
 
