@@ -418,6 +418,10 @@ def library() -> ct.CDLL:
     lib.medsboost_binner_stats.argtypes = [ct.c_void_p, F64P]
     lib.medsboost_binner_drop_rare.restype = ct.c_int64
     lib.medsboost_binner_drop_rare.argtypes = [ct.c_void_p, ct.c_int64]
+    lib.medsboost_binner_keep.restype = ct.c_int64
+    lib.medsboost_binner_keep.argtypes = [ct.c_void_p, U8P]
+    lib.medsboost_remap_columns.restype = ct.c_int
+    lib.medsboost_remap_columns.argtypes = [ct.c_void_p, ct.c_int64, I32P]
     lib.medsboost_binner_free.restype = None
     lib.medsboost_binner_free.argtypes = [ct.c_void_p]
     lib.medsboost_binner_view.restype = ct.c_int
@@ -764,6 +768,13 @@ class BinnedMatrix:
         if not self.finished or self.frozen_from is not None:
             raise ValueError("drop_rare needs a finished training BinnedMatrix")
         return int(library().medsboost_binner_drop_rare(self._handle, int(min_nnz)))
+
+    def keep_columns(self, keep: np.ndarray) -> int:
+        """Makes the columns where ``keep`` is False unusable, as :meth:`drop_rare`."""
+        if not self.finished or self.frozen_from is not None:
+            raise ValueError("keep_columns needs a finished training BinnedMatrix")
+        keep = np.ascontiguousarray(keep, dtype=np.uint8)
+        return int(library().medsboost_binner_keep(self._handle, _ptr(keep, U8P)))
 
     @property
     def n_rows(self) -> int:
@@ -1213,6 +1224,14 @@ class MedsBoost:
     @property
     def num_trees(self) -> int:
         return int(library().medsboost_num_trees(self._handle)) if self._handle is not None else 0
+
+    def keep_columns(self, keep: np.ndarray) -> None:
+        """Renumbers the model's columns to those where ``keep`` is True."""
+        keep = np.asarray(keep, dtype=bool)
+        lib = library()
+        new_of_old = np.where(keep, np.cumsum(keep) - 1, -1).astype(np.int32)
+        if lib.medsboost_remap_columns(self._handle, int(keep.sum()), _ptr(new_of_old, I32P)) != 0:
+            raise ValueError("the model splits on a column outside keep")
 
     def save(self, path, save_stats: bool | None = None) -> None:
         """Writes the model in medsboost's text format.
