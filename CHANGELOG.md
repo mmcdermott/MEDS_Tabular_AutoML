@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.3
+
+`medsboost` sweeps are faster again: the trials of a sweep share one binned cache whatever their code threshold,
+so a 6-trial sweep runs 1.6x faster than with 0.7.2, with the same scores. Sweeps can also stop early once the
+tuning score stops improving (`hydra.sweeper.patience`).
+
+### Added
+
+- `hydra.sweeper.patience` and `hydra.sweeper.min_delta` (#237, closes #227): the new default sweeper,
+    `optuna_patience`, is the Optuna sweeper stopped once the best tuning score has not improved by more than
+    `min_delta` for `patience` trials. `hydra.sweeper.n_trials` stays the maximum. Trials run in batches of
+    `hydra.sweeper.n_jobs` on one study, with the sampler and its seed carried over, and the check runs after each
+    batch. The evaluation callback still picks the best of all the trials that ran. Without `patience` (the
+    default), sweeps run every trial, as before.
+
+### Changed
+
+- The `medsboost` binned cache is shared across code thresholds (#236). With `data_loading_params.cache_matrices`,
+    a single model's binned train, tuning and held-out matrices now hold every tabularized column, and the cache
+    key no longer depends on the code masks or `model_launcher.min_column_nnz`. Each trial makes the columns its
+    code masks drop unusable, and after training renumbers the model to its own columns, so the saved model,
+    scores and feature importance are the same as when training on those columns alone. Since the default sweep
+    searches `tabularization.min_code_inclusion_count`, 0.7.2 missed the cache on almost every trial. On a 6-trial
+    sweep, the sweep is 1.6x faster than with 0.7.2 and data loading in each trial after the first about 5x faster,
+    with identical tuning and held-out AUROC. Each trial now holds every column, so a trial with a high code
+    threshold uses as much memory as one with a low threshold. Ensembles keep the previous behaviour. New
+    `BinnedMatrix.keep_columns` and `MedsBoost.keep_columns`.
+
 ## 0.7.2
 
 `medsboost` sweeps are faster: after the first trial, the streaming launcher loads its binned matrices from the
