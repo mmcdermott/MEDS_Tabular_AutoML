@@ -504,6 +504,13 @@ Do not pass `tabularization.min_code_inclusion_count` on the command line here: 
 is fixed at that value. Each of the `N_PARALLEL_WORKERS` parallel trials uses its share of the CPUs; to run the
 trials one at a time on every CPU instead, set `hydra.sweeper.n_jobs=1 hydra.launcher.n_jobs=1`.
 
+To stop a sweep once it has converged, add `hydra.sweeper.patience`: the sweep stops when the best tuning score
+has not improved by more than `hydra.sweeper.min_delta` for that many trials, and `hydra.sweeper.n_trials` stays
+the maximum. For example, `"hydra.sweeper.n_trials=100" "hydra.sweeper.patience=20" "hydra.sweeper.min_delta=0.002"`
+runs at most 100 trials and stops after 20 trials without a tuning AUROC gain above 0.002. Trials run in batches of
+`hydra.sweeper.n_jobs`, and the check runs after each batch, so a sweep can run up to `n_jobs - 1` trials past
+the patience. The best model is chosen among all the trials that ran.
+
 ??? note "Args Description for Model Stage"
 
     - `model_launcher`: `medsboost` (default), or one of `lightgbm`, `xgboost`, `knn_classifier`, `logistic_regression`, `random_forest_classifier`, `sgd_classifier`
@@ -513,6 +520,8 @@ trials one at a time on every CPU instead, set `hydra.sweeper.n_jobs=1 hydra.lau
     - `output_model_dir`: Where to save model outputs
     - `hydra.sweeper.n_trials`: Number of trials for hyperparameter optimization
     - `hydra.sweeper.n_jobs`: Number of parallel jobs for optimization
+    - `hydra.sweeper.patience`: Stop the sweep once the best tuning score has not improved for this many trials (checked after each batch of `n_jobs` trials). Default `null`: every one of the `n_trials` trials runs. With `ensemble.pool_tuning` (on in `model_launcher=medsboost_mix6`), the tuning score is in-sample, so the sweep stops on an in-sample objective.
+    - `hydra.sweeper.min_delta`: The improvement of the best tuning score that resets the patience (default `0`: any improvement).
     - `hydra.launcher.n_jobs`: Number of joblib worker processes (all CPUs by default). Each worker is started with `OMP_NUM_THREADS` set to the CPU count divided by this number, which caps the threads of medsboost (with its default `model_launcher.model.threads=0`), XGBoost and LightGBM. To run trials one at a time on many threads, set it to 1 along with `hydra.sweeper.n_jobs=1`; for XGBoost and LightGBM, also set `model_launcher.model.nthread` (XGBoost) or `model_launcher.model.num_threads` (LightGBM).
     - GPU training: `model_launcher.model.device=cuda` (XGBoost, with a CUDA build) or `model_launcher.model.device_type=gpu` (LightGBM; the pip wheels include this OpenCL backend on Linux and Windows). LightGBM's CUDA backend, `device_type=cuda`, needs a source build: `pip install lightgbm --no-binary lightgbm --config-settings=cmake.define.USE_CUDA=ON`.
     - `medsboost` (the default launcher): MEDS-Tab's own gradient-boosted trees for wide, sparse tabularized data, about 10x faster than LightGBM at equal AUROC on the MIMIC-IV MG tasks. It needs the compiled library (a source install with a C++17 compiler and OpenMP; see the tip above). Each tree uses one window per (code, aggregation), drawn from precomputed layouts (`model_launcher.model.layouts`), and half the training rows: GOSS keeps the 30% with the largest gradients plus a random 20% of the rest (`model_launcher.model.goss_top` / `goss_other`; `goss_top=0` uses `bagging_fraction`).
