@@ -467,12 +467,14 @@ def test_backend_selection(monkeypatch):
         engine.library.cache_clear()
 
 
-def medsboost_launcher(output: Path, labels: Path, cache_dir: Path | None, members: int = 1):
+def medsboost_launcher(
+    output: Path, labels: Path, cache_dir: Path | None, members: int = 1, threshold: int = 2
+):
     """The medsboost launcher on the tabularized test data, streaming (the default), small trees."""
     from MEDS_tabular_automl.medsboost_model import MedsBoostModel
 
     cfg = OmegaConf.merge(
-        dataset(output, labels, "train", 2, cache_dir).cfg,
+        dataset(output, labels, "train", threshold, cache_dir).cfg,
         {
             "path": {"cache_dir": str(cache_dir) if cache_dir else "unused"},
             "stream_binned": True,
@@ -539,3 +541,44 @@ def test_medsboost_binned_cache_gives_the_same_scores(meds, tmp_path, monkeypatc
     for split, (_, p) in expected.items():
         assert np.allclose(third[split][1], p, rtol=0, atol=1e-12), split
     assert not (np.load(built / "train" / "bin.npy") == 254).all()
+
+
+@pytest.mark.skipif(
+    not importlib.util.find_spec("MEDS_tabular_automl.medsboost._medsboost"), reason="no medsboost"
+)
+def test_medsboost_binned_cache_is_shared_across_code_thresholds(meds, tmp_path, monkeypatch):
+    """The binned cache holds every column, so trials with different min_code_inclusion_count share it, and
+    each trains the model (and scores) it trains without the cache, on its own columns."""
+    from MEDS_tabular_automl.medsboost import BinnedMatrix
+
+    labels = tmp_path / "labels"
+    write_labels(meds, labels, duplicates=True)
+    tabularize(meds, tmp_path / "tab", labels, "python")
+    cache = tmp_path / "cache"
+    low, high = 2, 20
+    masks = [dataset(tmp_path / "tab", labels, "train", t).code_masks for t in (low, high)]
+    assert sum(map(sum, masks[0].values())) > sum(map(sum, masks[1].values()))
+
+    scores(medsboost_launcher(tmp_path / "tab", labels, cache, threshold=low))
+    (built,) = (cache / "binned").iterdir()
+
+    def no_binning(*args, **kwargs):
+        raise AssertionError("the shards were binned again")
+
+    expected_model = medsboost_launcher(tmp_path / "tab", labels, None, threshold=high)
+    expected = scores(expected_model)
+    monkeypatch.setattr(BinnedMatrix, "add", no_binning)
+    cached_model = medsboost_launcher(tmp_path / "tab", labels, cache, threshold=high)
+    cached = scores(cached_model)
+    monkeypatch.undo()
+    assert [p.name for p in (cache / "binned").iterdir()] == [built.name]
+    for split, (y, p) in expected.items():
+        assert np.array_equal(cached[split][0], y), split
+        assert np.array_equal(cached[split][1], p), split
+    for kind in ("split", "gain"):
+        assert np.array_equal(
+            cached_model.model.feature_importance(kind), expected_model.model.feature_importance(kind)
+        ), kind
+    cached_model.save_model(tmp_path / "cached.txt")
+    expected_model.save_model(tmp_path / "expected.txt")
+    assert (tmp_path / "cached.txt").read_text() == (tmp_path / "expected.txt").read_text()

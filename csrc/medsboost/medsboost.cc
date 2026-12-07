@@ -1988,6 +1988,18 @@ int64_t medsboost_binner_drop_rare(void* b, int64_t min_nnz) {
   return usable;
 }
 
+// Makes the columns with keep[c] == 0 unusable, as drop_rare does.
+int64_t medsboost_binner_keep(void* b, const uint8_t* keep) {
+  Binner& t = *static_cast<Binner*>(b);
+  if (!t.done || t.frozen) return -1;
+  int64_t usable = 0;
+  for (int64_t c = 0; c < t.m; ++c) {
+    if (!keep[c]) set_unusable(&t.feats[c]);
+    usable += t.feats[c].nbin >= 2;
+  }
+  return usable;
+}
+
 void medsboost_binner_free(void* b) { delete static_cast<Binner*>(b); }
 
 // A finished binner as arrays, so the caller can store it and rebuild it later (a hyperparameter
@@ -2270,6 +2282,22 @@ int64_t medsboost_num_trees(const void* model) {
 
 int64_t medsboost_num_features(const void* model) {
   return static_cast<const Model*>(model)->m_cols;
+}
+
+// Renumbers the model's columns: column c becomes new_of_old[c] (-1: dropped) of m_new columns.
+int medsboost_remap_columns(void* model, int64_t m_new, const int32_t* new_of_old) {
+  Model& m = *static_cast<Model*>(model);
+  std::vector<int> fids(m.fids.size());
+  for (size_t i = 0; i < fids.size(); ++i) {
+    fids[i] = new_of_old[m.fids[i]];
+    if (fids[i] < 0) return 1;
+  }
+  for (Tree& t : m.trees)
+    for (Node& tn : t.nodes) tn.feat = new_of_old[tn.feat];
+  m.fids = std::move(fids);
+  m.m_cols = m_new;
+  m.index();
+  return 0;
 }
 
 void medsboost_free(void* model) { delete static_cast<Model*>(model); }
