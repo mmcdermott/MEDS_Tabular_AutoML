@@ -92,7 +92,6 @@ def test_log_tagged_integer_parameters_stay_integer(config_name, key, value):
     )
 
 
-
 class Batches:
     """Stands in for the Optuna sweeper: each sweep() adds n_trials trials of the given values."""
 
@@ -101,18 +100,22 @@ class Batches:
         self.storage = self.study_name = None
 
     def sweep(self, arguments):
-        study = optuna.create_study(storage=self.storage, study_name=self.study_name, load_if_exists=True,
-                                    direction="maximize")
+        study = optuna.create_study(
+            storage=self.storage, study_name=self.study_name, load_if_exists=True, direction="maximize"
+        )
         for _ in range(self.n_trials):
             study.tell(study.ask(), next(self.values))
 
 
-@pytest.mark.parametrize("values,patience,min_delta,run", [
-    ([0.5] * 9, 3, 0.0, 4),
-    ([0.5, 0.6, 0.6, 0.7, 0.7, 0.7, 0.7, 0.8, 0.9], 3, 0.0, 7),
-    ([0.5, 0.6, 0.601, 0.602, 0.603, 0.9, 0.9, 0.9, 0.9], 3, 0.01, 5),
-    ([0.5] * 9, None, 0.0, 9),
-])
+@pytest.mark.parametrize(
+    "values,patience,min_delta,run",
+    [
+        ([0.5] * 9, 3, 0.0, 4),
+        ([0.5, 0.6, 0.6, 0.7, 0.7, 0.7, 0.7, 0.8, 0.9], 3, 0.0, 7),
+        ([0.5, 0.6, 0.601, 0.602, 0.603, 0.9, 0.9, 0.9, 0.9], 3, 0.01, 5),
+        ([0.5] * 9, None, 0.0, 9),
+    ],
+)
 def test_patience(values, patience, min_delta, run):
     from hydra_plugins.meds_tab_sweeper import PatientOptunaSweeper
 

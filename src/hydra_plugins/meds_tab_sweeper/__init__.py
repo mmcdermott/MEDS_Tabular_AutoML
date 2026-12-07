@@ -1,6 +1,5 @@
 import logging
 from dataclasses import dataclass
-from typing import Optional
 
 import optuna
 from hydra.core.config_store import ConfigStore
@@ -14,7 +13,7 @@ class PatientOptunaSweeper(OptunaSweeper):
     """The Optuna sweeper, stopped once the best value has not improved by more than ``min_delta`` for
     ``patience`` trials."""
 
-    def __init__(self, patience: Optional[int] = None, min_delta: float = 0.0, **kwargs) -> None:
+    def __init__(self, patience: int | None = None, min_delta: float = 0.0, **kwargs) -> None:
         super().__init__(**kwargs)
         self.patience, self.min_delta = patience, min_delta
 
@@ -43,7 +42,7 @@ class PatientOptunaSweeper(OptunaSweeper):
 @dataclass
 class PatientOptunaSweeperConf(OptunaSweeperConf):
     _target_: str = "hydra_plugins.meds_tab_sweeper.PatientOptunaSweeper"
-    patience: Optional[int] = None
+    patience: int | None = None
     min_delta: float = 0.0
 
 
