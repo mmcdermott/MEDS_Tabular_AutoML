@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The MIMIC-IV tutorial is replaced by a [MEDS-DEV tutorial](https://meds-tab.readthedocs.io/en/latest/tutorial/)
+    (`docs/tutorial.md`): MEDS-DEV builds the MIMIC-IV demo and extracts three of its tasks
+    (`mortality/in_icu/first_24h`, `abnormal_lab/vital/hypotension/first_24h`, `abnormal_lab/cbc/leukocytosis/first_24h`),
+    MEDS-Tab tabularizes them and trains a model on each, and MEDS-DEV evaluates the predictions. It runs in about three minutes. It shows how to list the MEDS-DEV tasks a
+    dataset supports (168 for MIMIC-IV) and run any of them instead.
+
+### Removed
+
+- `MIMICIV_TUTORIAL/`, with its own ACES task definitions and `task_tabularize_meds.sh`. MEDS-DEV now maintains the
+    task definitions; this also drops the leaky length-of-stay tasks of #220.
+
 ## 0.7.3
 
 `medsboost` sweeps are faster again: the trials of a sweep share one binned cache whatever their code threshold,

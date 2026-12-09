@@ -6,7 +6,7 @@ site_author: Nassim Oufattole
 nav:
   - "Home": index.md
   - "Usage Guide": usage_guide.md
-  - "MIMICIV Tutorial": tutorial.md
+  - "Tutorial: MEDS-DEV tasks": tutorial.md
   - "Terminology": terminology.md
   - "Benchmark Results": prediction.md
   - "Computational Profiling": profiling.md
