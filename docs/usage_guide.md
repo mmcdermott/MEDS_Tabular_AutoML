@@ -250,7 +250,7 @@ meds-tab-tabularize \
 
 !!! tip "Several tasks"
 
-    Use one `output_dir` per task. Run `meds-tab-describe` once and copy its `metadata/` directory into each task's `output_dir` (e.g. `rsync -r "${OUTPUT_DIR}/metadata/" "${OUTPUT_DIR}/${TASK}/metadata"`), as [`MIMICIV_TUTORIAL/task_tabularize_meds.sh`](https://github.com/mmcdermott/MEDS_Tabular_AutoML/blob/main/MIMICIV_TUTORIAL/task_tabularize_meds.sh) does.
+    Use one `output_dir` per task. Run `meds-tab-describe` once and copy its `metadata/` directory into each task's `output_dir` (e.g. `rsync -r "${OUTPUT_DIR}/metadata/" "${OUTPUT_DIR}/${TASK}/metadata"`).
 
 !!! note "Code Inclusion Parameters"
 

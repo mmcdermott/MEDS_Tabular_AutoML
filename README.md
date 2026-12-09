@@ -34,7 +34,7 @@ MEDS-Tab reads data in the MEDS format. To convert your raw EHR data, use:
 
 ### II. Run MEDS-Tab
 
-Describe the codes, tabularize a task, and train a model with four commands (see [Quick Start](#quick-start)), then read the [Usage Guide](https://meds-tab.readthedocs.io/en/latest/usage_guide/) and the [MIMIC-IV tutorial](https://github.com/mmcdermott/MEDS_Tabular_AutoML/tree/main/MIMICIV_TUTORIAL) for every option.
+Describe the codes, tabularize a task, and train a model with four commands (see [Quick Start](#quick-start)), then read the [Usage Guide](https://meds-tab.readthedocs.io/en/latest/usage_guide/) for every option, and the [tutorial](https://meds-tab.readthedocs.io/en/latest/tutorial/) for an end-to-end run on MEDS-DEV tasks.
 
 ______________________________________________________________________
 
@@ -131,7 +131,7 @@ meds-tab-describe "input_dir=$MEDS_DIR/data" "output_dir=$OUTPUT_DIR" "input_lab
 
 ## Scripts and Examples
 
-For an end-to-end example over MIMIC-IV, see the [MIMIC-IV tutorial](https://github.com/mmcdermott/MEDS_Tabular_AutoML/tree/main/MIMICIV_TUTORIAL).
+For an end-to-end example, see the [tutorial](https://meds-tab.readthedocs.io/en/latest/tutorial/): it extracts two [MEDS-DEV](https://github.com/Medical-Event-Data-Standard/MEDS-DEV) tasks from the MIMIC-IV demo, trains a model on each, and evaluates them with MEDS-DEV.
 
 See [`/tests/test_integration.py`](https://github.com/mmcdermott/MEDS_Tabular_AutoML/blob/main/tests/test_integration.py) for the whole pipeline run on synthetic data. It is a functional test, also run with `pytest`.
 
