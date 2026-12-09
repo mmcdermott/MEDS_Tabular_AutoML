@@ -131,7 +131,7 @@ meds-tab-describe "input_dir=$MEDS_DIR/data" "output_dir=$OUTPUT_DIR" "input_lab
 
 ## Scripts and Examples
 
-For an end-to-end example, see the [tutorial](https://meds-tab.readthedocs.io/en/latest/tutorial/): it extracts two [MEDS-DEV](https://github.com/Medical-Event-Data-Standard/MEDS-DEV) tasks from the MIMIC-IV demo, trains a model on each, and evaluates them with MEDS-DEV.
+For an end-to-end example, see the [tutorial](https://meds-tab.readthedocs.io/en/latest/tutorial/): it extracts three [MEDS-DEV](https://github.com/Medical-Event-Data-Standard/MEDS-DEV) tasks from the MIMIC-IV demo, trains a model on each, and evaluates them with MEDS-DEV.
 
 See [`/tests/test_integration.py`](https://github.com/mmcdermott/MEDS_Tabular_AutoML/blob/main/tests/test_integration.py) for the whole pipeline run on synthetic data. It is a functional test, also run with `pytest`.
 

@@ -5,9 +5,9 @@
 ### Changed
 
 - The MIMIC-IV tutorial is replaced by a [MEDS-DEV tutorial](https://meds-tab.readthedocs.io/en/latest/tutorial/)
-    (`docs/tutorial.md`): MEDS-DEV builds the MIMIC-IV demo and extracts two of its tasks
-    (`mortality/in_icu/first_24h`, `abnormal_lab/vital/hypotension/first_24h`), MEDS-Tab tabularizes them and trains
-    a model on each, and MEDS-DEV evaluates the predictions. It runs in about three minutes.
+    (`docs/tutorial.md`): MEDS-DEV builds the MIMIC-IV demo and extracts three of its tasks
+    (`mortality/in_icu/first_24h`, `abnormal_lab/vital/hypotension/first_24h`, `abnormal_lab/cbc/leukocytosis/first_24h`),
+    MEDS-Tab tabularizes them and trains a model on each, and MEDS-DEV evaluates the predictions. It runs in about three minutes.
 
 ### Removed
 

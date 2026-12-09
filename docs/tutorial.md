@@ -1,15 +1,16 @@
 # Tutorial: MEDS-DEV tasks on MIMIC-IV
 
-This tutorial trains MEDS-Tab models on two tasks from [MEDS-DEV](https://github.com/Medical-Event-Data-Standard/MEDS-DEV), the MEDS benchmark, and scores them with MEDS-DEV's evaluation. MEDS-DEV builds the dataset and extracts the task labels; MEDS-Tab tabularizes and trains.
+This tutorial trains MEDS-Tab models on three tasks from [MEDS-DEV](https://github.com/Medical-Event-Data-Standard/MEDS-DEV), the MEDS benchmark, and scores them with MEDS-DEV's evaluation. MEDS-DEV builds the dataset and extracts the task labels; MEDS-Tab tabularizes and trains.
 
 It runs on the open [MIMIC-IV demo](https://physionet.org/content/mimic-iv-demo/) (100 patients, no credentials needed) in about three minutes, most of it building the dataset. The same commands run on the full MIMIC-IV, or on any MEDS dataset MEDS-DEV supports.
 
-The two tasks are:
+The three tasks are:
 
 - `mortality/in_icu/first_24h`: does the patient die in the ICU, predicted 24 hours after ICU admission;
-- `abnormal_lab/vital/hypotension/first_24h`: does the patient have a low mean arterial pressure in the next 24 hours, predicted 24 hours after hospital admission.
+- `abnormal_lab/vital/hypotension/first_24h`: does the patient have a low mean arterial pressure in the next 24 hours, predicted 24 hours after hospital admission;
+- `abnormal_lab/cbc/leukocytosis/first_24h`: does the patient have a high white blood cell count in the next 24 hours, predicted 24 hours after hospital admission.
 
-`src/MEDS_DEV/tasks/` in the MEDS-DEV repository lists all the tasks, each with its [ACES](https://github.com/justin13601/ACES) definition. Any of them can replace these two below.
+`src/MEDS_DEV/tasks/` in the MEDS-DEV repository lists all the tasks, each with its [ACES](https://github.com/justin13601/ACES) definition. Any of them can replace these three below.
 
 !!! note "Platform"
 
@@ -31,6 +32,7 @@ MEDS_DIR=$ROOT/mimic_iv_demo  # the MEDS dataset
 TASKS=(
     "mortality/in_icu/first_24h"
     "abnormal_lab/vital/hypotension/first_24h"
+    "abnormal_lab/cbc/leukocytosis/first_24h"
 )
 ```
 
@@ -54,7 +56,13 @@ done
 
 `meds-dev-task` runs the task's ACES configuration with MIMIC-IV's predicates. The labels are laid out like the data, one file per data shard (`$ROOT/labels/$TASK/<split>/<shard>.parquet`), with columns `subject_id`, `prediction_time` and `boolean_value`. That is the `input_label_dir` MEDS-Tab reads.
 
-On the demo, the ICU mortality task has 74 labels (9 positive) and the hypotension task 27 (11 positive).
+On the demo, the tasks are small:
+
+| Task                                       | Labels (positive) | Held-out labels (positive) |
+| ------------------------------------------ | ----------------- | -------------------------- |
+| `mortality/in_icu/first_24h`               | 74 (9)            | 6 (0)                      |
+| `abnormal_lab/vital/hypotension/first_24h` | 27 (11)           | 2 (0)                      |
+| `abnormal_lab/cbc/leukocytosis/first_24h`  | 28 (10)           | 3 (1)                      |
 
 ## 4. Tabularize and train
 
@@ -109,7 +117,7 @@ done
 
 !!! warning "Demo scores"
 
-    The demo's held-out split has only a few labels per task, and none positive for these two, so its held-out AUROC is undefined: `NaN` in `results.json`, `0.0` in `performance.log`. The demo checks that the pipeline runs; train on the full MIMIC-IV for meaningful scores.
+    The demo's held-out split has only a few labels per task. Only leukocytosis has both classes in it, so it is the only task with a held-out AUROC; for the other two it is undefined (`NaN` in `results.json`, `0.0` in `performance.log`). With 3 held-out labels, even that AUROC says nothing about the model: the demo checks that the pipeline runs. Train on the full MIMIC-IV for meaningful scores.
 
 ## Next steps
 
