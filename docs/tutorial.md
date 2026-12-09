@@ -10,7 +10,9 @@ The three tasks are:
 - `abnormal_lab/vital/hypotension/first_24h`: does the patient have a low mean arterial pressure in the next 24 hours, predicted 24 hours after hospital admission;
 - `abnormal_lab/cbc/leukocytosis/first_24h`: does the patient have a high white blood cell count in the next 24 hours, predicted 24 hours after hospital admission.
 
-`src/MEDS_DEV/tasks/` in the MEDS-DEV repository lists all the tasks, each with its [ACES](https://github.com/justin13601/ACES) definition. Any of them can replace these three below.
+!!! tip "Pick your own tasks"
+
+    These three are only examples, chosen because they are quick to extract on the demo. **Any MEDS-DEV task that supports your dataset works the same way**: put its name in the `TASKS` list below and nothing else changes. MEDS-DEV defines more than 150 tasks for MIMIC-IV (168 at the time of writing), across mortality, readmission, length of stay, ICU transfer, abnormal labs, new diagnoses and disease progression. [Step 3](#3-extract-the-task-labels) shows how to list them.
 
 !!! note "Platform"
 
@@ -21,10 +23,10 @@ The three tasks are:
 ```console
 python -m venv .venv
 source .venv/bin/activate
-pip install "meds-tab>=0.7.3" "MEDS-DEV>=0.2.0"
+pip install "meds-tab>=0.7.3" "MEDS-DEV @ git+https://github.com/Medical-Event-Data-Standard/MEDS-DEV.git"
 ```
 
-Both packages install in one environment. `meds-dev-dataset` installs the dataset's own extraction pipeline in a temporary environment of its own.
+MEDS-DEV is installed from GitHub because its latest PyPI release (0.2.0) ships only 8 of its tasks. Both packages install in one environment. `meds-dev-dataset` installs the dataset's own extraction pipeline in a temporary environment of its own.
 
 ```console
 ROOT=$PWD/meds_tab_tutorial   # everything below is written here
@@ -47,6 +49,19 @@ This downloads the MIMIC-IV demo from PhysioNet and converts it to MEDS with [MI
 For the full MIMIC-IV, drop `demo=True`; it needs credentialed [PhysioNet](https://physionet.org/content/mimiciv/) access. If you already have a MEDS dataset, skip this step and point `$MEDS_DIR` at it.
 
 ## 3. Extract the task labels
+
+Each MEDS-DEV task lists the datasets it supports. To list every task that supports MIMIC-IV:
+
+```console
+python -c '
+from MEDS_DEV.tasks import TASKS
+for name, task in sorted(TASKS.items()):
+    if "MIMIC-IV" in (task["metadata"].supported_datasets or []):
+        print(name)
+'
+```
+
+The task definitions, with a description of each task, are in [`src/MEDS_DEV/tasks/`](https://github.com/Medical-Event-Data-Standard/MEDS-DEV/tree/main/src/MEDS_DEV/tasks) of the MEDS-DEV repository. Put the ones you want in `TASKS`, then extract their labels:
 
 ```console
 for TASK in "${TASKS[@]}"; do
@@ -121,7 +136,7 @@ done
 
 ## Next steps
 
-- Run more MEDS-DEV tasks: only the `TASKS` list changes.
+- Run more MEDS-DEV tasks: any of the 150+ MIMIC-IV tasks listed in [step 3](#3-extract-the-task-labels), or of the tasks supporting your own dataset; only the `TASKS` list changes. Expect few or no labels for many of them on the demo's 100 patients: use the full MIMIC-IV for those.
 - To submit results to MEDS-DEV, use its `meds-dev-model` helper with the MEDS-Tab model it defines, and package the evaluation with `meds-dev-pack-result` (see the [MEDS-DEV README](https://github.com/Medical-Event-Data-Standard/MEDS-DEV)).
 - Write your own task: an ACES configuration gives labels in the same format (see the [ACES documentation](https://eventstreamaces.readthedocs.io/)).
 - Versions up to 0.7.3 shipped a `MIMICIV_TUTORIAL/` directory with its own task definitions and a `task_tabularize_meds.sh` script; see the [0.7.3 tree](https://github.com/mmcdermott/MEDS_Tabular_AutoML/tree/0.7.3/MIMICIV_TUTORIAL) if you need them.
