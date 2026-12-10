@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.7.4
+
+`medsboost` trains in bounded memory: its column layouts are built when first used and freed past a memory budget
+(`layout_memory_gb`, default half the job's free memory), with the same model as before (#241). The MIMIC-IV
+tutorial is replaced by a MEDS-DEV tutorial (#240).
+
 ### Fixed
 
 - `medsboost` no longer builds all of its column layouts up front. Each layout is a row-major copy of about a fifth

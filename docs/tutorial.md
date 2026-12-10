@@ -23,7 +23,7 @@ The three tasks are:
 ```console
 python -m venv .venv
 source .venv/bin/activate
-pip install "meds-tab>=0.7.3" "MEDS-DEV @ git+https://github.com/Medical-Event-Data-Standard/MEDS-DEV.git"
+pip install "meds-tab>=0.7.4" "MEDS-DEV @ git+https://github.com/Medical-Event-Data-Standard/MEDS-DEV.git"
 ```
 
 MEDS-DEV is installed from GitHub because its latest PyPI release (0.2.0) ships only 8 of its tasks. Both packages install in one environment. `meds-dev-dataset` installs the dataset's own extraction pipeline in a temporary environment of its own.
