@@ -1083,11 +1083,12 @@ void* medsboost_train(int64_t n, int64_t m_cols, const int64_t* csc_ptr, const i
 
 // params: [0] threads, [1] max_bin, [2] num_leaves, [3] min_child_samples, [4] lambda_l2,
 //         [5] learning_rate, [6] bagging_fraction, [7] max_rounds, [8] early_stopping, [9] seed,
-//         [10] min_sum_hessian, [11] slot_k, [12] refresh, [13] unused, [14] layouts,
+//         [10] min_sum_hessian, [11] slot_k, [12] refresh, [13] layout memory budget in bytes
+//         (<= 0: no limit), [14] layouts,
 //         [15] goss_top, [16] goss_other, [17] precision (0: single, 1: double histograms)
 // info out: [0] best_iter, [1] trees, [2] t_bins, [3] t_rowbins, [4] t_trees_total, [5] t_subset,
 //           [6] t_grow, [7] t_score, [8] train_rows_nnz_kept, [9] t_root, [10] t_partition,
-//           [11] t_big_splits, [12] t_small_splits, [13] n_big, [14] n_small
+//           [11] t_big_splits, [12] t_small_splits, [13] n_big, [14] n_small, [15] layout builds
 template <class HB>
 static void* train_t(TrainData& D, const float* y, const float* y_tun, const int32_t* slot_of,
                      const double* params, double* out_tun, double* out_held, double* info) {
@@ -1106,6 +1107,10 @@ static void* train_t(TrainData& D, const float* y, const float* y_tun, const int
                goss_other = params[16];  // GOSS row sampling (goss_top = 0: bagging)
   int n_layouts =
       std::max(0, static_cast<int>(params[14]));  // precomputed layouts (0 = sample per refresh)
+  // Bytes the built layouts may take together (<= 0: no limit). Layouts are built when first drawn
+  // and, past the budget, the least recently used ones are freed and rebuilt when drawn again: the
+  // same layouts and draws as building them all up front, so the same model, in bounded memory.
+  const double layout_budget = params[13];
   omp_set_num_threads(threads);
 
   // Training data: bins per column, the training column store and the evaluation rows' bins.
@@ -1239,6 +1244,9 @@ static void* train_t(TrainData& D, const float* y, const float* y_tun, const int
     int64_t total_bins = 0;
   };
   std::vector<Layout> layouts;
+  std::vector<std::vector<int>> layout_cols;  // each layout's columns, drawn up front
+  std::vector<int64_t> layout_bytes, layout_last;  // built size (0: not built), last tree used
+  int64_t built_bytes = 0, n_builds = 0;
   int cur_layout = -1;
   auto swap_with = [&](Layout& lay) {
     used.swap(lay.used);
@@ -1253,6 +1261,13 @@ static void* train_t(TrainData& D, const float* y, const float* y_tun, const int
     NC = std::max<int>(1, static_cast<int>(cf.size()) - 1);
     std::swap(L, lay.L);
     std::swap(total_bins, lay.total_bins);
+  };
+  // Bytes held by the current layout's buffers.
+  auto current_bytes = [&]() -> int64_t {
+    return static_cast<int64_t>(sizeof(int) * (used.capacity() + loc.capacity() + cf.capacity()) +
+                                sizeof(int64_t) * (off.capacity() + sp.capacity()) +
+                                sizeof(uint16_t) * (sv.capacity() + rel16.capacity()) +
+                                sizeof(uint32_t) * rel32.capacity());
   };
   // Subset (sp, sv), chunks (cf) and row chunk offsets (rel16 / rel32) for `used`.
   auto build_current = [&]() {
@@ -1425,8 +1440,11 @@ static void* train_t(TrainData& D, const float* y, const float* y_tun, const int
     std::fill(in_bag.begin(), in_bag.end(), 0);
     for (int64_t r : rows) in_bag[r] = 1;
     if (it % refresh == 0 && n_layouts > 0) {
-      if (layouts.empty()) {  // build all layouts once
+      if (layouts.empty()) {  // draw every layout's columns once (built when first used)
         layouts.resize(n_layouts);
+        layout_cols.resize(n_layouts);
+        layout_bytes.assign(n_layouts, 0);
+        layout_last.assign(n_layouts, -1);
         std::vector<size_t> base(slots.size(), 0);
         for (int k = 0; k < n_layouts; ++k) {
           if (k % 7 == 0)
@@ -1434,20 +1452,42 @@ static void* train_t(TrainData& D, const float* y, const float* y_tun, const int
               std::uniform_int_distribution<size_t> pick(0, slots[si].size() - 1);
               base[si] = pick(rng);
             }
-          used = always;
+          std::vector<int>& cols = layout_cols[k];
+          cols = always;
           for (size_t si = 0; si < slots.size(); ++si)
-            used.push_back(slots[si][(base[si] + k % 7) % slots[si].size()]);
-          std::sort(used.begin(), used.end());
-          used.erase(std::unique(used.begin(), used.end()), used.end());
-          loc.assign(m_cols, -1);
-          build_current();
-          swap_with(layouts[k]);
+            cols.push_back(slots[si][(base[si] + k % 7) % slots[si].size()]);
+          std::sort(cols.begin(), cols.end());
+          cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
         }
       }
       std::uniform_int_distribution<int> pick_layout(0, n_layouts - 1);
       const int j = pick_layout(rng);
       if (cur_layout >= 0) swap_with(layouts[cur_layout]);  // return the current one to its slot
-      swap_with(layouts[j]);
+      if (layout_bytes[j] == 0) {
+        // Free the least recently used layouts until one more (sized as the largest built so far)
+        // fits the budget; the drawn one is always built.
+        if (layout_budget > 0) {
+          const int64_t need = *std::max_element(layout_bytes.begin(), layout_bytes.end());
+          while (built_bytes > 0 && static_cast<double>(built_bytes + need) > layout_budget) {
+            int lru = -1;
+            for (int k = 0; k < n_layouts; ++k)
+              if (layout_bytes[k] > 0 && (lru < 0 || layout_last[k] < layout_last[lru])) lru = k;
+            layouts[lru] = Layout();  // frees its buffers
+            built_bytes -= layout_bytes[lru];
+            layout_bytes[lru] = 0;
+          }
+        }
+        swap_with(layouts[j]);  // the (empty) slot's buffers become current; refill them
+        used = layout_cols[j];
+        loc.assign(m_cols, -1);
+        build_current();
+        layout_bytes[j] = std::max<int64_t>(1, current_bytes());
+        built_bytes += layout_bytes[j];
+        ++n_builds;
+      } else {
+        swap_with(layouts[j]);
+      }
+      layout_last[j] = it;
       cur_layout = j;
     } else if (it % refresh == 0) {
       // Feature sampling: always-used + slot_k per slot; local ids follow global order.
@@ -1898,6 +1938,7 @@ static void* train_t(TrainData& D, const float* y, const float* y_tun, const int
   info[12] = t_small;
   info[13] = n_big;
   info[14] = n_small;
+  info[15] = static_cast<double>(n_builds);
   Model* model = new Model();
   model->m_cols = m_cols;
   model->init = init;
