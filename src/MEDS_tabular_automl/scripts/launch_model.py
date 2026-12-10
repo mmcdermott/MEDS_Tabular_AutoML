@@ -46,9 +46,13 @@ def main(cfg: DictConfig) -> float:
 
     # Write the trial's predictions while its model and data are loaded: the evaluation callback copies
     # them with the best trial instead of reloading the model and every split afterwards.
-    if hasattr(model_launcher, "load_model"):
+    if hasattr(model_launcher, "_predict"):
         for split in cfg.get("prediction_splits", []):
             model_launcher.predict(split).write_parquet(trial_output_dir / f"{split}_predictions.parquet")
+
+    # Solver iterations (scikit-learn models), to tell a converged fit from one cut at max_iter.
+    if hasattr(model_launcher, "training_info") and (info := model_launcher.training_info()):
+        (trial_output_dir / "training_info.json").write_text(json.dumps(info))
 
     # save model config
     config_fp = trial_output_dir / f"{cfg.path.config_log_stem}.log"

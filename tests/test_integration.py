@@ -5,10 +5,13 @@ import subprocess
 from io import StringIO
 from pathlib import Path
 
+import hydra
 import meds
 import numpy as np
 import polars as pl
+import scipy.sparse as sp
 from hydra import compose, initialize
+from hydra.core.utils import setup_globals
 from meds_evaluation.schema import validate_binary_classification_schema
 from omegaconf import OmegaConf
 
@@ -279,6 +282,11 @@ def test_integration(tmp_path):
         if model == "medsboost":
             model_config["model_launcher.model.save_stats"] = True
         overrides = [f"tabularization.aggs={stdout_agg.strip()}"]
+        if model == "logistic_regression":  # scaled, as MEDS-DEV's meds_tab/lr runs it
+            overrides.append(
+                "model_launcher/data_processing_params/normalization@data_processing_params.normalization="
+                "max_abs_scaler"
+            )
         if model == "autogluon":
             script = "meds-tab-autogluon"
         else:
@@ -319,6 +327,25 @@ def test_integration(tmp_path):
         else:
             assert len(glob.glob(str(output_model_dir / "*/sweep_results/**/*.pkl"))) == 2
             assert len(glob.glob(str(output_model_dir / "*/best_trial/*.pkl"))) == 1
+            # scikit-learn models write their predictions too (since 0.7.5).
+            best = next(output_model_dir.iterdir()) / "best_trial"
+            for split in ("held_out", "tuning"):
+                validate_binary_classification_schema(pl.read_parquet(best / f"{split}_predictions.parquet"))
+            if model == "logistic_regression":
+                info = json.loads((best / "training_info.json").read_text())
+                assert set(info) == {"n_iter", "max_iter", "converged"}
+                # The scaler is fitted on the training split only, and every split is scaled with it.
+                setup_globals()  # the resolvers (e.g. `now`) the trial's config uses
+                trial = OmegaConf.load(best / "config.log")
+                launcher = hydra.utils.instantiate(trial.model_launcher)
+                held_out = TabularDataset(launcher.cfg, "held_out")
+                train = TabularDataset(launcher.cfg, "train")
+                assert train.scaler is held_out.scaler
+                train_raw = sp.vstack(
+                    [train._get_shard_by_index(i)[0] for i in range(len(train._data_shards))]
+                )
+                expected = np.abs(train_raw.toarray()).max(axis=0)
+                assert np.allclose(held_out.scaler.max_abs_, expected)
         shutil.rmtree(output_model_dir)
 
     for model in [
