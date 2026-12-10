@@ -1244,7 +1244,7 @@ static void* train_t(TrainData& D, const float* y, const float* y_tun, const int
     int64_t total_bins = 0;
   };
   std::vector<Layout> layouts;
-  std::vector<std::vector<int>> layout_cols;  // each layout's columns, drawn up front
+  std::vector<std::vector<int>> layout_cols;       // each layout's columns, drawn up front
   std::vector<int64_t> layout_bytes, layout_last;  // built size (0: not built), last tree used
   int64_t built_bytes = 0, n_builds = 0;
   int cur_layout = -1;

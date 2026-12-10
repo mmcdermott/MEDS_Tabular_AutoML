@@ -62,7 +62,10 @@ def _fit(data, binned, **kw):
 @pytest.mark.parametrize("binned", [False, True])
 def test_budget_changes_builds_not_the_model(data, binned):
     """With no limit every drawn layout is built once; with a budget that holds one layout they are freed and
-    rebuilt. The predictions are identical either way."""
+    rebuilt.
+
+    The predictions are identical either way.
+    """
     Xh = data[2][0]
     unlimited = _fit(data, binned, layout_memory_gb=0)
     tiny = _fit(data, binned, layout_memory_gb=1e-9)

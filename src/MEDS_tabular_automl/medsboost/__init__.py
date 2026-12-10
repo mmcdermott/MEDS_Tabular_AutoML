@@ -311,8 +311,10 @@ def _meminfo_kb(key: str, path: str = "/proc/meminfo") -> int | None:
 
 def memory_limits() -> dict[str, int]:
     """Every memory limit (bytes) this process can see, by source (sources that do not apply are left out):
+
     the cgroup limit, Slurm's ``SLURM_MEM_PER_NODE`` (or ``SLURM_MEM_PER_CPU`` x CPUs, both in MB), and the
-    machine's ``MemTotal``."""
+    machine's ``MemTotal``.
+    """
     lim = {}
     if (n := _cgroup_memory_limit()) is not None:
         lim["cgroup"] = n
@@ -328,7 +330,10 @@ def memory_limits() -> dict[str, int]:
 def default_layout_budget() -> int:
     """Bytes the column layouts of a training call may take by default (``layout_memory_gb=None``): half of
     what this process can still allocate, i.e. the smallest of :func:`memory_limits` minus its resident
-    memory, and at most the machine's ``MemAvailable``. 0 (no limit) when no limit is visible."""
+    memory, and at most the machine's ``MemAvailable``.
+
+    0 (no limit) when no limit is visible.
+    """
     lim = memory_limits()
     if not lim:
         return 0
