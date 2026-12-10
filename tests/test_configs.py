@@ -45,7 +45,7 @@ def test_model_config(model_launcher_override, imputer, normalization, tmp_path)
     with initialize(version_base=None, config_path="../src/MEDS_tabular_automl/configs/"):
         overrides = [
             f"model_launcher={model_launcher_override}",
-            # Config group overrides (the dotted `data_processing_params.imputer=...` would only set a string).
+            # Config group overrides: the dotted `data_processing_params.imputer=...` only sets a string.
             f"model_launcher/data_processing_params/imputer@data_processing_params.imputer={imputer}",
             "model_launcher/data_processing_params/normalization@data_processing_params.normalization="
             f"{normalization}",
