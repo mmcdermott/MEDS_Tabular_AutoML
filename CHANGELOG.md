@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.7.5
+
+The scikit-learn launchers are fixed and complete (#244): `logistic_regression` runs on scikit-learn 1.10, the
+imputer and scaler options apply and are fitted on the training split only, and every trial writes its
+predictions and, for iterative solvers, whether the solver converged.
+
 ### Fixed
 
 - `model_launcher=logistic_regression` works with scikit-learn 1.10: its config no longer passes `penalty`, which
