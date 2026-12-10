@@ -260,6 +260,90 @@ def _cgroup_cpu_quota(
     return max(1, min(limits)) if limits else None
 
 
+def _cgroup_memory_limit(
+    root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = Path("/proc/self/cgroup")
+) -> int | None:
+    """Bytes allowed by the cgroup memory limit of this process (Slurm jobs, containers), the smallest along
+    its cgroup path; None without a limit. Reads cgroup v2 ``memory.max``, else cgroup v1
+    ``memory.limit_in_bytes``.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d); (d / "job" / "step").mkdir(parents=True)
+        ...     _ = (d / "proc").write_text("0::/job/step")
+        ...     _ = (d / "memory.max").write_text("max")
+        ...     _ = (d / "job" / "memory.max").write_text("8589934592")
+        ...     _cgroup_memory_limit(d, d / "proc")
+        8589934592
+        >>> _cgroup_memory_limit(Path("/nonexistent"), Path("/nonexistent/proc")) is None
+        True
+    """
+    limits = []
+    with contextlib.suppress(OSError, ValueError):
+        rel = ""
+        for line in proc_cgroup.read_text().splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip().strip("/")
+        d = root / rel if rel else root
+        while True:
+            with contextlib.suppress(OSError, ValueError):
+                value = (d / "memory.max").read_text().strip()
+                if value != "max":
+                    limits.append(int(value))
+            if d == root or root not in d.parents:
+                break
+            d = d.parent
+    with contextlib.suppress(OSError, ValueError):
+        value = int((root / "memory" / "memory.limit_in_bytes").read_text())
+        if value < 1 << 60:  # cgroup v1 writes a huge number for "no limit"
+            limits.append(value)
+    return min(limits) if limits else None
+
+
+def _meminfo_kb(key: str, path: str = "/proc/meminfo") -> int | None:
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        for line in Path(path).read_text().splitlines():
+            if line.startswith(key + ":"):
+                return int(line.split()[1])
+    return None
+
+
+def memory_limits() -> dict[str, int]:
+    """Every memory limit (bytes) this process can see, by source (sources that do not apply are left out):
+
+    the cgroup limit, Slurm's ``SLURM_MEM_PER_NODE`` (or ``SLURM_MEM_PER_CPU`` x CPUs, both in MB), and the
+    machine's ``MemTotal``.
+    """
+    lim = {}
+    if (n := _cgroup_memory_limit()) is not None:
+        lim["cgroup"] = n
+    if (n := _env_int("SLURM_MEM_PER_NODE")) is not None:
+        lim["SLURM_MEM_PER_NODE"] = n << 20
+    elif (n := _env_int("SLURM_MEM_PER_CPU")) is not None:
+        lim["SLURM_MEM_PER_CPU"] = (n << 20) * (_env_int("SLURM_CPUS_PER_TASK") or 1)
+    if (n := _meminfo_kb("MemTotal")) is not None:
+        lim["MemTotal"] = n << 10
+    return lim
+
+
+def default_layout_budget() -> int:
+    """Bytes the column layouts of a training call may take by default (``layout_memory_gb=None``): half of
+    what this process can still allocate, i.e. the smallest of :func:`memory_limits` minus its resident
+    memory, and at most the machine's ``MemAvailable``.
+
+    0 (no limit) when no limit is visible.
+    """
+    lim = memory_limits()
+    if not lim:
+        return 0
+    rss = (_meminfo_kb("VmRSS", "/proc/self/status") or 0) << 10
+    free = min(lim.values()) - rss
+    if (avail := _meminfo_kb("MemAvailable")) is not None:
+        free = min(free, avail << 10)
+    return max(1, free // 2)
+
+
 def thread_limits() -> dict[str, int]:
     """Every CPU limit this process can see, by source (sources that do not apply are left out):
 
@@ -814,6 +898,12 @@ class MedsBoost:
         min_sum_hessian: minimum hessian sum in each child.
         layouts: number of precomputed column layouts (multiple of 7); 0 draws a fresh column sample every
             `refresh` trees instead. Only matters when slots are given.
+        layout_memory_gb: memory (GB) the built layouts may hold together. A layout is a row-major copy of
+            its columns (about a fifth of the training data each with MEDS-Tab's windows), built when a tree
+            first draws it; past this budget the least recently used ones are freed and rebuilt when drawn
+            again. The layouts and draws are the same, so the model is too: only training time changes.
+            None: half of the memory still available when training starts (:func:`default_layout_budget`);
+            0: no limit (every layout stays built).
         refresh: trees per column sample (or per layout draw).
         slot_k: columns of each slot a sample uses (``layouts=0`` only); 1 = one window per (code,
             aggregation).
@@ -849,6 +939,7 @@ class MedsBoost:
         seed: int = 1,
         min_sum_hessian: float | None = None,
         layouts: int | None = None,
+        layout_memory_gb: float | None = None,
         refresh: int = 1,
         save_stats: bool = False,
         slot_k: int = 1,
@@ -900,6 +991,9 @@ class MedsBoost:
             "precision": precision,  # "float" or "double" once fit resolves "auto"
         }
         self.save_stats = bool(save_stats)  # an output option, not a training parameter
+        if layout_memory_gb is not None and layout_memory_gb < 0:
+            raise ValueError(f"layout_memory_gb must be >= 0 or None, got {layout_memory_gb}")
+        self.layout_memory_gb = layout_memory_gb  # a memory limit: does not change the model
         self._handle = None
         self.info: dict = {}
 
@@ -944,7 +1038,14 @@ class MedsBoost:
             "partition_s": float(info[10]),
             "split_hist_s": float(info[11] + info[12]),
             "score_s": float(info[7]),
+            # Layouts built (more than `layouts` when the memory budget freed and rebuilt some).
+            "layout_builds": int(info[15]),
         }
+
+    def _layout_budget(self) -> float:
+        """Bytes the built layouts may take (0: no limit), resolved when a training call starts."""
+        gb = getattr(self, "layout_memory_gb", None)
+        return float(default_layout_budget()) if gb is None else float(gb) * 2**30
 
     def _param_array(self) -> np.ndarray:
         p = self.params
@@ -963,7 +1064,7 @@ class MedsBoost:
                 p["min_sum_hessian"],
                 p["slot_k"],
                 p["refresh"],
-                1,
+                self._layout_budget(),
                 p["layouts"],
                 p["goss_top"],  # GOSS top share (0: bagging)
                 p["goss_other"],  # GOSS other share

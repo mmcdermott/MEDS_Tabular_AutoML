@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+## 0.7.4
+
+`medsboost` trains in bounded memory: its column layouts are built when first used and freed past a memory budget
+(`layout_memory_gb`, default half the job's free memory), with the same model as before (#241). The MIMIC-IV
+tutorial is replaced by a MEDS-DEV tutorial (#240).
+
+### Fixed
+
+- `medsboost` no longer builds all of its column layouts up front. Each layout is a row-major copy of about a fifth
+    of the training data, so the 28 layouts of the low-prevalence profile took ~5x the binned training data: eICU
+    hourly decompensation (10.5M training rows, 52 GB binned) ran out of memory at 256 GB. Layouts are now drawn as
+    before but built when a tree first uses one, within `model_launcher.model.layout_memory_gb` (default: half the
+    memory still available when training starts, from the cgroup / Slurm limit; `0`: no limit). Past the budget the
+    least recently used layouts are freed and rebuilt when drawn again, so the model is identical (same layouts,
+    same draws, bit-identical predictions) and only training time grows (up to ~1.6x with a budget of a quarter of
+    the layouts in a synthetic benchmark). `info["layout_builds"]` counts the builds.
+
+### Changed
+
+- The MIMIC-IV tutorial is replaced by a [MEDS-DEV tutorial](https://meds-tab.readthedocs.io/en/latest/tutorial/)
+    (`docs/tutorial.md`): MEDS-DEV builds the MIMIC-IV demo and extracts three of its tasks
+    (`mortality/in_icu/first_24h`, `abnormal_lab/vital/hypotension/first_24h`, `abnormal_lab/cbc/leukocytosis/first_24h`),
+    MEDS-Tab tabularizes them and trains a model on each, and MEDS-DEV evaluates the predictions. It runs in about three minutes. It shows how to list the MEDS-DEV tasks a
+    dataset supports (168 for MIMIC-IV) and run any of them instead.
+
+### Removed
+
+- `MIMICIV_TUTORIAL/`, with its own ACES task definitions and `task_tabularize_meds.sh`. MEDS-DEV now maintains the
+    task definitions; this also drops the leaky length-of-stay tasks of #220.
+
 ## 0.7.3
 
 `medsboost` sweeps are faster again: the trials of a sweep share one binned cache whatever their code threshold,

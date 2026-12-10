@@ -63,6 +63,11 @@ model_launcher:
     # Column sampling: each tree uses one window per (code, aggregation), drawn from `layouts` precomputed layouts
     # (a multiple of 7; 0 draws a fresh sample every `refresh` trees instead).
     layouts: null
+    # Memory (GB) the built layouts may hold together (each is a row-major copy of about a fifth of the training data).
+    # Layouts are built when first drawn; past the budget the least recently used are freed and rebuilt when drawn
+    # again: same model, more time. null: half the memory still available when training starts (job/cgroup limit
+    # minus what the run holds); 0: no limit.
+    layout_memory_gb: null
     refresh: 1
     # Columns of each (code, aggregation) slot a tree may use; more than 1 needs layouts: 0.
     slot_k: 1
