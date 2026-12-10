@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+
+- `medsboost` no longer builds all of its column layouts up front. Each layout is a row-major copy of about a fifth
+    of the training data, so the 28 layouts of the low-prevalence profile took ~5x the binned training data: eICU
+    hourly decompensation (10.5M training rows, 52 GB binned) ran out of memory at 256 GB. Layouts are now drawn as
+    before but built when a tree first uses one, within `model_launcher.model.layout_memory_gb` (default: half the
+    memory still available when training starts, from the cgroup / Slurm limit; `0`: no limit). Past the budget the
+    least recently used layouts are freed and rebuilt when drawn again, so the model is identical (same layouts,
+    same draws, bit-identical predictions) and only training time grows (up to ~1.6x with a budget of a quarter of
+    the layouts in a synthetic benchmark). `info["layout_builds"]` counts the builds.
+
 ### Changed
 
 - The MIMIC-IV tutorial is replaced by a [MEDS-DEV tutorial](https://meds-tab.readthedocs.io/en/latest/tutorial/)
