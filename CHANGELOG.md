@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Fixed
+
+- `model_launcher=logistic_regression` works with scikit-learn 1.10: its config no longer passes `penalty`, which
+    1.10 removed (L2 stays the default).
+- The imputer and scaler options are applied. They are set under `data_processing_params`, but the datasets read
+    them from `data_loading_params`, so they were silently ignored. Select one with a config group override, e.g.
+    `model_launcher/data_processing_params/normalization@data_processing_params.normalization=max_abs_scaler`
+    (the dotted `data_processing_params.normalization=...` only sets a string). `data_loading_params` is still read
+    when the processing option is unset.
+- The imputer and scaler are fitted on the training split only, then shared by every split. Each split's dataset
+    used to fit the shared object on its own shards, so the statistics mixed every split, held-out included; the
+    scaler is now also fitted on imputed data.
+
+### Added
+
+- scikit-learn launchers write `<split>_predictions.parquet` for each trial, like the tree launchers, and
+    `training_info.json` (`n_iter`, `max_iter`, `converged`) for iterative solvers such as `LogisticRegression`;
+    a fit that stops at `max_iter` logs a warning.
+
 ## 0.7.4
 
 `medsboost` trains in bounded memory: its column layouts are built when first used and freed past a memory budget

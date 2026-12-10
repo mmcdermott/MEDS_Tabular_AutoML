@@ -117,6 +117,36 @@ class SklearnModel(BaseModel):
             self.model.fit(self.dtrain.get_data(), self.dtrain.get_label())
         else:
             self._fit_from_partial()
+        info = self.training_info()
+        if info.get("converged") is False:
+            logger.warning(
+                f"{self.model.__class__.__name__} stopped at max_iter={info['max_iter']} before converging "
+                f"(n_iter={info['n_iter']}); consider scaling the features or raising max_iter."
+            )
+
+    def training_info(self) -> dict:
+        """Iterations of an iterative solver, when the model reports them (e.g. ``LogisticRegression``).
+
+        ``n_iter``, ``max_iter`` and ``converged`` (``n_iter < max_iter``); empty for other models.
+
+        Examples:
+            >>> from types import SimpleNamespace
+            >>> m = SklearnModel.__new__(SklearnModel)
+            >>> m.model = SimpleNamespace(n_iter_=np.array([37]), max_iter=100)
+            >>> m.training_info()
+            {'n_iter': 37, 'max_iter': 100, 'converged': True}
+            >>> m.model = SimpleNamespace(n_iter_=np.array([100]), max_iter=100)
+            >>> m.training_info()["converged"]
+            False
+            >>> m.model = SimpleNamespace()
+            >>> m.training_info()
+            {}
+        """
+        n_iter, max_iter = getattr(self.model, "n_iter_", None), getattr(self.model, "max_iter", None)
+        if n_iter is None or max_iter is None:
+            return {}
+        n_iter = int(np.max(n_iter))
+        return {"n_iter": n_iter, "max_iter": int(max_iter), "converged": n_iter < int(max_iter)}
 
     def train(self):
         """Trains the model."""
@@ -135,44 +165,34 @@ class SklearnModel(BaseModel):
         self.ituning = SklearnIterator(self.cfg, split="tuning")
         self.iheld_out = SklearnIterator(self.cfg, split="held_out")
 
+    def _predict(self, split: str = "held_out") -> tuple[np.ndarray, np.ndarray]:
+        """Returns the labels and positive-class probabilities of a split, in the iterator's order."""
+        if split == meds.tuning_split:
+            dsplit, isplit = self.dtuning, self.ituning
+        elif split == meds.held_out_split:
+            dsplit, isplit = self.dheld_out, self.iheld_out
+        elif split == meds.train_split:
+            dsplit, isplit = self.dtrain, self.itrain
+        else:
+            raise ValueError(f"Split {split} is not valid.")
+        if not hasattr(self.model, "predict_proba"):
+            raise ValueError(f"Model {self.model.__class__.__name__} does not have a predict_proba method.")
+        if self.keep_data_in_memory:
+            return np.asarray(dsplit.get_label()), self.model.predict_proba(dsplit.get_data())[:, 1]
+        y_pred, y_true = [], []
+        for shard_idx in range(len(isplit._data_shards)):
+            data, labels = isplit.get_data_shards(shard_idx)
+            y_pred.extend(self.model.predict_proba(data)[:, 1])
+            y_true.extend(labels)
+        return np.array(y_true), np.array(y_pred)
+
     def evaluate(self, split: str = "tuning") -> float:
-        """Evaluates the model on the tuning set.
+        """Evaluates the model on a split.
 
         Returns:
             The evaluation metric as the ROC AUC score.
         """
-        # depending on split point to correct data
-        if split == meds.tuning_split:
-            dsplit = self.dtuning
-            isplit = self.ituning
-        elif split == meds.held_out_split:
-            dsplit = self.dheld_out
-            isplit = self.iheld_out
-        elif split == meds.train_split:
-            dsplit = self.dtrain
-            isplit = self.itrain
-        else:
-            raise ValueError(f"Split {split} is not valid.")
-
-        # check if model has predict_proba method
-        if not hasattr(self.model, "predict_proba"):
-            raise ValueError(f"Model {self.model.__class__.__name__} does not have a predict_proba method.")
-
-        # two cases: data is in memory or data is streamed
-        if self.keep_data_in_memory:
-            y_pred = self.model.predict_proba(dsplit.get_data())[:, 1]
-            y_true = dsplit.get_label()
-        else:
-            y_pred = []
-            y_true = []
-            for shard_idx in range(len(isplit._data_shards)):
-                data, labels = isplit.get_data_shards(shard_idx)
-                y_pred.extend(self.model.predict_proba(data)[:, 1])
-                y_true.extend(labels)
-            y_pred = np.array(y_pred)
-            y_true = np.array(y_true)
-
-        # check if y_pred and y_true are not empty
+        y_true, y_pred = self._predict(split)
         if len(y_pred) == 0 or len(y_true) == 0:
             raise ValueError("Predictions or true labels are empty.")
         return roc_auc_score(y_true, y_pred)
