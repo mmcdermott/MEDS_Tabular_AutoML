@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import meds
 import numpy as np
 import polars as pl
 import scipy.sparse as sp
@@ -124,8 +125,9 @@ class TabularDataset(TimeableMixin):
 
         self.codes_set, self.code_masks, self.num_features = self._get_code_set()
 
-        self._set_scaler()
+        self.imputer = self.scaler = None
         self._set_imputer()
+        self._set_scaler()
 
         self.valid_event_ids, self.labels = self._load_ids_and_labels()
         # check if the labels are empty
@@ -287,44 +289,60 @@ class TabularDataset(TimeableMixin):
         corrs = np.apply_along_axis(lambda col: pearsonr(col.flatten(), y)[0], 0, X.toarray())
         return corrs
 
-    def _set_imputer(self):
-        """Sets the imputer for the data."""
-        if (
-            hasattr(self.cfg.data_loading_params, "imputer")
-            and self.cfg.data_loading_params.imputer.imputer_target
-        ):
-            imputer = self.cfg.data_loading_params.imputer.imputer_target
-            if hasattr(imputer, "partial_fit"):
-                for i in range(len(self._data_shards)):
-                    X, _ = self._get_shard_by_index(i)
-                    imputer.partial_fit(X)
-            elif hasattr(imputer, "fit"):
-                imputer.fit(self._get_shard_by_index(0)[0])
-            else:
-                raise ValueError("Imputer must have a fit or partial_fit method.")
-            self.imputer = imputer
+    def _preprocessor(self, group: str, key: str):
+        """The configured imputer or scaler (``data_processing_params.<group>.<key>``), or None.
+
+        ``data_loading_params.<group>.<key>`` is still read when the processing one is unset: versions before
+        0.7.5 read the preprocessors from there, so configs written for them keep working.
+        """
+        for params in ("data_processing_params", "data_loading_params"):
+            section = self.cfg.get(params)
+            node = section.get(group) if section is not None else None
+            value = node.get(key) if node is not None else None
+            if value:
+                return value
+        return None
+
+    def _fit_preprocessor(self, preprocessor, kind: str):
+        """Fits an imputer or scaler on the training split, once, and returns it.
+
+        Every split shares the configured object, so it is fitted the first time any split needs it, always on
+        the training split's shards: the tuning and held-out splits are transformed with the training
+        statistics (fitting them on their own split, as versions before 0.7.5 would have, leaks held-out
+        statistics into the features). Fitting uses ``partial_fit`` shard by shard when available, else
+        ``fit`` on the stacked shards.
+        """
+        if getattr(preprocessor, "_meds_tab_fitted_on_train", False):
+            return preprocessor
+        if self.split != meds.train_split:
+            # Builds the training split's dataset, which fits the shared preprocessors on its own shards.
+            TabularDataset(self.cfg, split=meds.train_split)
+            if not getattr(preprocessor, "_meds_tab_fitted_on_train", False):
+                raise RuntimeError(f"The {kind} was not fitted on the training split.")
+            return preprocessor
+        if not (hasattr(preprocessor, "partial_fit") or hasattr(preprocessor, "fit")):
+            raise ValueError(f"The {kind} must have a fit or partial_fit method.")
+        shards = (self._get_shard_by_index(i)[0] for i in range(len(self._data_shards)))
+        if kind == "scaler" and getattr(self, "imputer", None) is not None:
+            shards = (self.imputer.transform(X) for X in shards)  # the scaler sees what it will transform
+        if hasattr(preprocessor, "partial_fit"):
+            for X in shards:
+                preprocessor.partial_fit(X)
         else:
-            self.imputer = None
+            preprocessor.fit(sp.vstack(list(shards)))
+        preprocessor._meds_tab_fitted_on_train = True
+        return preprocessor
+
+    def _set_imputer(self):
+        """Sets the imputer (``data_processing_params.imputer.imputer_target``), fitted on the train split."""
+        imputer = self._preprocessor("imputer", "imputer_target")
+        self.imputer = None if imputer is None else self._fit_preprocessor(imputer, "imputer")
 
     def _set_scaler(self):
-        """Sets the scaler for the data."""
-        if (
-            hasattr(self.cfg.data_loading_params, "normalization")
-            and self.cfg.data_loading_params.normalization.normalizer
-        ):
-            scaler = self.cfg.data_loading_params.normalization.normalizer
-            if hasattr(scaler, "partial_fit"):
-                for i in range(len(self._data_shards)):
-                    X, _ = self._get_shard_by_index(i)
-                    scaler.partial_fit(X)
-            elif hasattr(scaler, "fit"):
-                X = self._get_shard_by_index(0)[0]
-                scaler.fit(X)
-            else:
-                raise ValueError("Scaler must have a fit or partial_fit method.")
-            self.scaler = scaler
-        else:
-            self.scaler = None
+        """Sets the scaler (``data_processing_params.normalization.normalizer``), fitted on the train
+        split."""
+        scaler = self._preprocessor("normalization", "normalizer")
+        self.scaler = None if scaler is None else self._fit_preprocessor(scaler, "scaler")
 
     def _impute_and_scale_data(self, data: sp.csc_matrix) -> sp.csc_matrix:
         """Scales the data using the fitted scaler.

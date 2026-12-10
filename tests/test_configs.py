@@ -45,8 +45,10 @@ def test_model_config(model_launcher_override, imputer, normalization, tmp_path)
     with initialize(version_base=None, config_path="../src/MEDS_tabular_automl/configs/"):
         overrides = [
             f"model_launcher={model_launcher_override}",
-            f"data_processing_params.imputer={imputer}",
-            f"data_processing_params.normalization={normalization}",
+            # Config group overrides (the dotted `data_processing_params.imputer=...` would only set a string).
+            f"model_launcher/data_processing_params/imputer@data_processing_params.imputer={imputer}",
+            "model_launcher/data_processing_params/normalization@data_processing_params.normalization="
+            f"{normalization}",
         ] + [f"{k}={v}" for k, v in model_launcher_config_kwargs.items()]
         cfg = compose(config_name="launch_model", overrides=overrides, return_hydra_config=True)
 
@@ -87,6 +89,7 @@ def test_model_config(model_launcher_override, imputer, normalization, tmp_path)
                 "model_launcher should be an instance of SklearnModel"
             )
     assert cfg.tabularization.window_sizes
+    assert cfg.data_processing_params.normalization.normalizer._target_.startswith("sklearn.preprocessing.")
 
 
 def test_generate_subsets_configs():
